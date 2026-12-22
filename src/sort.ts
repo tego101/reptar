@@ -1,0 +1,16 @@
+import { TreeNode } from "./api";
+export type SortMode = "az" | "za" | "new" | "old";
+export const SORT_LABELS: Record<SortMode, string> = { az: "A → Z", za: "Z → A", new: "Recently modified", old: "Oldest first" };
+export const newest = (n: TreeNode): number => (n.type === "note" ? n.mtime || 0 : Math.max(0, ...(n.children || []).map(newest)));
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+export function sortNodes(nodes: TreeNode[] | undefined, mode: SortMode): TreeNode[] {
+  return [...(nodes || [])].sort((a, b) => {
+    if (a.type !== b.type) return a.type === "folder" ? -1 : 1;
+    switch (mode) {
+      case "za": return collator.compare(b.name, a.name);
+      case "new": return newest(b) - newest(a) || collator.compare(a.name, b.name);
+      case "old": return newest(a) - newest(b) || collator.compare(a.name, b.name);
+      default: return collator.compare(a.name, b.name);
+    }
+  });
+}

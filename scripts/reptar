@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SRC="${BASH_SOURCE[0]}"
+while [ -L "$SRC" ]; do
+  DIR="$(cd -P "$(dirname "$SRC")" && pwd)"; SRC="$(readlink "$SRC")"; [[ $SRC != /* ]] && SRC="$DIR/$SRC"
+done
+APP_DIR="$(cd -P "$(dirname "$SRC")/.." && pwd)"
+
+LABEL="dev.reptar"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+LOG="$HOME/Library/Logs/reptar.log"
+DOMAIN="gui/$(id -u)"
+PORT="${PORT:-7777}"
+
+is_loaded() { launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; }
+
+write_plist() {
+  local node; node="$(command -v node)" || { echo "node not found in PATH" >&2; exit 1; }
+  mkdir -p "$(dirname "$PLIST")" "$(dirname "$LOG")"
+  cat > "$PLIST" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key><array>
+    <string>$node</string>
+    <string>$APP_DIR/node_modules/tsx/dist/cli.mjs</string>
+    <string>$APP_DIR/server/index.ts</string>
+  </array>
+  <key>WorkingDirectory</key><string>$APP_DIR</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>$(dirname "$node"):/usr/local/bin:/usr/bin:/bin</string>
+    <key>NODE_ENV</key><string>production</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>StandardOutPath</key><string>$LOG</string>
+  <key>StandardErrorPath</key><string>$LOG</string>
+</dict></plist>
+PL
+}
+
+reload_service() {
+  if is_loaded; then
+    launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+    for _ in $(seq 1 50); do is_loaded || break; sleep 0.2; done   # launchctl bootout is asynchronous
+  fi
+  write_plist
+  launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null || { sleep 1; launchctl bootstrap "$DOMAIN" "$PLIST"; }
+}
+
+wait_up() {
+  for _ in $(seq 1 30); do
+    curl -fs "http://127.0.0.1:$PORT/api/config" >/dev/null 2>&1 && return 0; sleep 0.5
+  done; return 1
+}
+
+cmd="${1:-help}"
+case "$cmd" in
+  install)
+    [ -d "$APP_DIR/node_modules" ] || (cd "$APP_DIR" && npm install)
+    [ -d "$APP_DIR/dist" ] || (cd "$APP_DIR" && npm run build)
+    is_loaded && launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+    write_plist
+    launchctl bootstrap "$DOMAIN" "$PLIST"
+    mkdir -p "$HOME/.local/bin" && ln -sf "$APP_DIR/scripts/reptar" "$HOME/.local/bin/reptar"
+    if wait_up; then echo "Reptar is running → http://localhost:$PORT (starts automatically at login)"
+    else echo "Installed, but it didn't respond yet. Check: reptar logs" >&2; fi
+    case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "Tip: add ~/.local/bin to your PATH to use 'reptar' anywhere." ;; esac ;;
+  uninstall)
+    is_loaded && launchctl bootout "$DOMAIN/$LABEL" || true
+    rm -f "$PLIST" "$HOME/.local/bin/reptar"
+    echo "Service removed (your notes and ~/.reptar are untouched)." ;;
+  start)
+    [ -f "$PLIST" ] || { echo "Not installed. Run: reptar install" >&2; exit 1; }
+    reload_service
+    wait_up && echo "Running → http://localhost:$PORT" || { echo "Not responding; see: reptar logs" >&2; exit 1; } ;;
+  stop)
+    is_loaded && launchctl bootout "$DOMAIN/$LABEL" && echo "Stopped (will start again at next login; 'reptar start' to resume)." || echo "Not running." ;;
+  restart)
+    [ -f "$PLIST" ] || { echo "Not installed. Run: reptar install" >&2; exit 1; }
+    reload_service
+    wait_up && echo "Restarted → http://localhost:$PORT" || { echo "Not responding; see: reptar logs" >&2; exit 1; } ;;
+  rebuild)
+    (cd "$APP_DIR" && npm run build) && "$0" restart ;;
+  status)
+    if is_loaded; then
+      pid="$(launchctl print "$DOMAIN/$LABEL" | awk '/^[[:space:]]*pid =/{print $3}')"
+      if curl -fs "http://127.0.0.1:$PORT/api/config" >/dev/null 2>&1; then echo "running (pid ${pid:-?}) → http://localhost:$PORT"; else echo "loaded but not responding (pid ${pid:-none}) — see: reptar logs"; fi
+    else echo "stopped$([ -f "$PLIST" ] && echo ' (installed; starts at login)' || echo ' (not installed)')"; fi ;;
+  logs) touch "$LOG"; tail -n 50 -f "$LOG" ;;
+  *) cat <<H
+Usage: reptar <command>
+  install     register as a login service and start it
+  uninstall   stop and remove the service
+  start | stop | restart
+  rebuild     rebuild the frontend, then restart (after pulling code changes)
+  status      show whether it's running
+  logs        follow the log ($LOG)
+H
+  ;;
+esac
