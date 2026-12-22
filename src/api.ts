@@ -3,7 +3,7 @@ import { cacheDel, cacheGet, cacheKeys, cachePut, discard, enqueue, flushQueue, 
 export type Root = { id: string; name: string; path: string; exists: boolean };
 export type TreeNode = { name: string; path: string; type: "folder" | "note"; mtime?: number; children?: TreeNode[] };
 export type NoteInfo = { root: string; rootName: string; path: string; name: string; mtime: number; snippet: string; tags: string[] };
-export type TrashItem = { id: string; root: string; rootName: string; path: string; name: string; type: "note" | "folder"; deletedAt: number };
+export type TrashItem = { id: string; root: string; rootName: string; path: string; name: string; type: "note" | "folder" | "file"; deletedAt: number };
 export type Overview = {
   tags: { tag: string; count: number }[];
   recent: NoteInfo[]; pinned: NoteInfo[]; total: number;
@@ -125,15 +125,15 @@ export const api = {
     await enqueue(root, path, content ?? "", { create: true });
     return { path };
   },
-  rename: async (root: string, path: string, name: string): Promise<{ path: string }> => {
+  rename: async (root: string, path: string, name: string): Promise<{ path: string; changed?: string[] }> => {
     const n = await locate(root, path);
-    if (!n.local) return req<{ path: string }>("/api/node", json("PATCH", { root, path: n.path, name }));
+    if (!n.local) return req<{ path: string; changed?: string[] }>("/api/node", json("PATCH", { root, path: n.path, name }));
     const to = await freePath(root, dirname(n.path), name);
     await relocate(n.local, to); return { path: to };
   },
-  move: async (root: string, path: string, newParent: string): Promise<{ path: string }> => {
+  move: async (root: string, path: string, newParent: string): Promise<{ path: string; changed?: string[] }> => {
     const n = await locate(root, path);
-    if (!n.local) return req<{ path: string }>("/api/node", json("PATCH", { root, path: n.path, newParent }));
+    if (!n.local) return req<{ path: string; changed?: string[] }>("/api/node", json("PATCH", { root, path: n.path, newParent }));
     const to = await freePath(root, newParent, baseName(n.path));
     await relocate(n.local, to); return { path: to };
   },
@@ -147,7 +147,7 @@ export const api = {
     await discard(root, n.path); return { ok: true, trashId: id };
   },
   trash: () => req<TrashItem[]>("/api/trash"),
-  restore: async (id: string): Promise<{ root: string; path: string; type: "note" | "folder" }> => {
+  restore: async (id: string): Promise<{ root: string; path: string; type: TrashItem["type"] }> => {
     const q = localTrash.get(id);
     if (!q) return req(`/api/trash/${id}/restore`, { method: "POST" });
     const path = await freePath(q.root, dirname(q.path), baseName(q.path));

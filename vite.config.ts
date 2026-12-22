@@ -19,6 +19,6 @@ const swPrecache = () => ({
 export default defineConfig({
   plugins: [react(), swPrecache()],
   define: { "process.env.IS_PREACT": JSON.stringify("false") },
-  server: { host: true, port: 5173, proxy: { "/api": "http://localhost:7777" } },
+  server: { host: process.env.DEV_HOST || "localhost", port: 5173, proxy: { "/api": { target: `http://127.0.0.1:${process.env.PORT || 7777}`, changeOrigin: false } } },
   build: { chunkSizeWarningLimit: 4000 },
 });

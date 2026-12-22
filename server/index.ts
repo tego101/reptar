@@ -1,7 +1,7 @@
 import express from "express";
 import multer from "multer";
 import fs from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -23,12 +23,43 @@ type R2Cfg = { accountId: string; accessKeyId: string; secretAccessKey: string; 
 type Config = { roots: Root[]; pins?: Pin[]; r2?: R2Cfg };
 
 async function loadConfig(): Promise<Config> {
-  try { return JSON.parse(await fs.readFile(CONFIG_FILE, "utf8")); } catch { return { roots: [] }; }
+  let raw: string;
+  try { raw = await fs.readFile(CONFIG_FILE, "utf8"); }
+  catch (e: any) { if (e.code === "ENOENT") return { roots: [] }; throw new HttpError(500, `Can't read Reptar's settings (${CONFIG_FILE}): ${e.code || "unknown error"}`); }
+  let c: any = null;
+  try { c = JSON.parse(raw); } catch {}
+  if (!c || typeof c !== "object" || Array.isArray(c) || (c.roots !== undefined && !Array.isArray(c.roots)))
+    throw new HttpError(500, `Reptar's settings file is damaged and was left untouched. Fix or remove ${CONFIG_FILE}`);
+  return { ...c, roots: c.roots ?? [] };
 }
-async function saveConfig(c: Config) {
-  await fs.mkdir(HOME_DIR, { recursive: true });
-  await fs.writeFile(CONFIG_FILE, JSON.stringify(c, null, 2), { mode: 0o600 });
-  await fs.chmod(CONFIG_FILE, 0o600).catch(() => {});
+let configQueue: Promise<unknown> = Promise.resolve();
+function updateConfig<T>(change: (c: Config) => T | Promise<T>): Promise<T> {
+  const run = configQueue.then(async () => {
+    const cfg = await loadConfig(), before = JSON.stringify(cfg);
+    const out = await change(cfg);
+    if (JSON.stringify(cfg) !== before) {
+      await fs.mkdir(HOME_DIR, { recursive: true });
+      await writeAtomic(CONFIG_FILE, JSON.stringify(cfg, null, 2), 0o600);
+    }
+    return out;
+  });
+  configQueue = run.catch(() => {});
+  return run;
+}
+
+async function writeAtomic(file: string, data: string, mode?: number) {
+  const target = await fs.realpath(file).catch(() => file);
+  const keep = mode ?? (await fs.stat(target).catch(() => null))?.mode;
+  const tmp = path.join(path.dirname(target), `.reptar-${crypto.randomBytes(6).toString("hex")}.tmp`);
+  try {
+    const h = await fs.open(tmp, "wx", mode);
+    try { await h.writeFile(data); if (keep !== undefined) await h.chmod(keep & 0o777); await h.sync(); } finally { await h.close(); }
+    await fs.rename(tmp, target);
+  } catch (e: any) {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    if (mode === undefined && keep !== undefined && ["EACCES", "EPERM"].includes(e.code)) return fs.writeFile(target, data);
+    throw e;
+  }
 }
 
 const complete = (c?: Partial<R2Cfg> | null): c is R2Cfg => !!(c && (c.accountId || c.endpoint) && c.accessKeyId && c.secretAccessKey && c.bucket && c.publicUrl);
@@ -68,9 +99,18 @@ async function getRoot(id: unknown): Promise<Root> {
   if (!r) throw new HttpError(404, "Unknown folder");
   return r;
 }
-function inside(root: Root, rel: unknown = ""): string {
+const within = (dir: string, abs: string) => abs === dir || abs.startsWith(dir.endsWith(path.sep) ? dir : dir + path.sep);
+async function realTarget(abs: string): Promise<string> {
+  try { return await fs.realpath(abs); }
+  catch (e: any) {
+    if (e.code !== "ENOENT") throw new HttpError(400, "Invalid path");
+    if (await fs.lstat(abs).catch(() => null)) throw new HttpError(400, "Broken link");
+    return path.join(await realTarget(path.dirname(abs)), path.basename(abs));
+  }
+}
+async function inside(root: Root, rel: unknown = ""): Promise<string> {
   const abs = path.resolve(root.path, String(rel || ""));
-  if (abs !== root.path && !abs.startsWith(root.path + path.sep)) throw new HttpError(400, "Path escapes folder");
+  if (abs.includes("\0") || !within(root.path, abs) || !within(await realTarget(root.path), await realTarget(abs))) throw new HttpError(400, "Path escapes folder");
   return abs;
 }
 const cleanName = (n: unknown) => {
@@ -100,13 +140,12 @@ async function readTree(abs: string, rel: string): Promise<TreeNode[]> {
 }
 
 async function remapPins(rootId: string, from: string, to: string | null) {
-  const cfg = await loadConfig();
-  if (!cfg.pins?.length) return;
-  cfg.pins = cfg.pins.flatMap((p) => {
-    if (p.root !== rootId || (p.path !== from && !p.path.startsWith(from + "/"))) return [p];
-    return to === null ? [] : [{ root: rootId, path: to + p.path.slice(from.length) }];
+  await updateConfig((cfg) => {
+    cfg.pins = cfg.pins?.flatMap((p) => {
+      if (p.root !== rootId || (p.path !== from && !p.path.startsWith(from + "/"))) return [p];
+      return to === null ? [] : [{ root: rootId, path: to + p.path.slice(from.length) }];
+    });
   });
-  await saveConfig(cfg);
 }
 
 const clip = (t: string, n: number) => (t.length <= n ? t : t.slice(0, n).replace(/\s+\S*$/, "") + "…");
@@ -165,7 +204,7 @@ async function collect(root: Root) {
 
 const TRASH_DIR = path.join(HOME_DIR, "trash");
 const TRASH_DAYS = 30;
-type TrashMeta = { id: string; root: string; rootName: string; path: string; name: string; type: "note" | "folder"; deletedAt: number };
+type TrashMeta = { id: string; root: string; rootName: string; path: string; name: string; type: "note" | "folder" | "file"; deletedAt: number };
 async function moveAny(from: string, to: string) {
   try { await fs.rename(from, to); }
   catch (e: any) { if (e.code !== "EXDEV") throw e; await fs.cp(from, to, { recursive: true }); await fs.rm(from, { recursive: true }); }
@@ -176,7 +215,7 @@ async function moveToTrash(root: Root, abs: string, rel: string): Promise<TrashM
   const dir = path.join(TRASH_DIR, id);
   await fs.mkdir(dir, { recursive: true });
   await moveAny(abs, path.join(dir, "item"));
-  const meta: TrashMeta = { id, root: root.id, rootName: root.name, path: rel, name: path.basename(abs).replace(/\.md$/i, ""), type: stat.isDirectory() ? "folder" : "note", deletedAt: Date.now() };
+  const meta: TrashMeta = { id, root: root.id, rootName: root.name, path: rel, name: path.basename(abs).replace(/\.md$/i, ""), type: stat.isDirectory() ? "folder" : /\.md$/i.test(abs) ? "note" : "file", deletedAt: Date.now() };
   await fs.writeFile(path.join(dir, "meta.json"), JSON.stringify(meta));
   return meta;
 }
@@ -204,6 +243,7 @@ function hostAllowed(header: string | undefined): boolean {
     h.endsWith(".ts.net") || h.endsWith(".local") || h.endsWith(".localhost") || extraHosts.includes(h);
 }
 app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
   if (!hostAllowed(req.headers.host)) return res.status(403).json({ error: `Host "${req.headers.host}" is not allowed. Add it to ALLOWED_HOSTS.` });
   const origin = req.headers.origin;
   if (origin && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
@@ -213,6 +253,7 @@ app.use((req, res, next) => {
   next();
 });
 app.use(express.json({ limit: "20mb" }));
+app.use((req, _res, next) => { req.body ??= {}; next(); });
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024 } });
 
 app.get("/api/config", wrap(async (_req, res) => { res.json({ r2: !!(await getR2()), home: os.homedir(), defaultNotesDir: DEFAULT_NOTES_DIR }); }));
@@ -222,7 +263,6 @@ app.get("/api/roots", wrap(async (_req, res) => {
   res.json(roots.map((r) => ({ ...r, exists: existsSync(r.path) })));
 }));
 app.post("/api/roots", wrap(async (req, res) => {
-  const cfg = await loadConfig();
   let abs: string;
   if (req.body.create) {
     const base = req.body.parent ? path.resolve(String(req.body.parent)) : DEFAULT_NOTES_DIR;
@@ -232,25 +272,23 @@ app.post("/api/roots", wrap(async (req, res) => {
     abs = path.resolve(String(req.body.path || ""));
     if (!(await fs.stat(abs).catch(() => null))?.isDirectory()) throw new HttpError(400, "Not a folder");
   }
-  const existing = cfg.roots.find((r) => r.path === abs);
-  if (existing) return res.json(existing);
-  const root = { id: crypto.randomUUID().slice(0, 8), name: req.body.name?.trim() || path.basename(abs), path: abs };
-  cfg.roots.push(root);
-  await saveConfig(cfg);
-  res.json(root);
+  const name = String(req.body.name ?? "").trim() || path.basename(abs) || abs;
+  res.json(await updateConfig((cfg) => {
+    let root = cfg.roots.find((r) => r.path === abs);
+    if (!root) cfg.roots.push(root = { id: crypto.randomUUID().slice(0, 8), name, path: abs });
+    return root;
+  }));
 }));
 app.patch("/api/roots/:id", wrap(async (req, res) => {
-  const cfg = await loadConfig();
-  const r = cfg.roots.find((x) => x.id === req.params.id);
-  if (!r) throw new HttpError(404, "Unknown folder");
-  r.name = cleanName(req.body.name);
-  await saveConfig(cfg);
-  res.json(r);
+  res.json(await updateConfig((cfg) => {
+    const r = cfg.roots.find((x) => x.id === req.params.id);
+    if (!r) throw new HttpError(404, "Unknown folder");
+    r.name = cleanName(req.body.name);
+    return r;
+  }));
 }));
 app.delete("/api/roots/:id", wrap(async (req, res) => {
-  const cfg = await loadConfig();
-  cfg.roots = cfg.roots.filter((r) => r.id !== req.params.id);
-  await saveConfig(cfg);
+  await updateConfig((cfg) => { cfg.roots = cfg.roots.filter((r) => r.id !== req.params.id); });
   res.json({ ok: true });
 }));
 
@@ -279,40 +317,42 @@ app.get("/api/tree/:root", wrap(async (req, res) => {
 }));
 app.post("/api/node", wrap(async (req, res) => {
   const root = await getRoot(req.body.root);
-  const parent = inside(root, req.body.parent);
+  const parent = await inside(root, req.body.parent);
   const name = cleanName(req.body.name || (req.body.type === "folder" ? "New folder" : "Untitled"));
   if (req.body.type === "folder") {
     const p = await uniquePath(parent, name);
     await fs.mkdir(p);
     return res.json({ path: path.relative(root.path, p).split(path.sep).join("/") });
   }
+  const content = req.body.content ?? "";
+  if (typeof content !== "string") throw new HttpError(400, "Note content must be text");
   const p = await uniquePath(parent, name.replace(/\.md$/i, ""), ".md");
-  await fs.writeFile(p, req.body.content ?? "");
+  await fs.writeFile(p, content, { flag: "wx" });
   res.json({ path: path.relative(root.path, p).split(path.sep).join("/") });
 }));
 app.patch("/api/node", wrap(async (req, res) => {
   const root = await getRoot(req.body.root);
-  const from = inside(root, req.body.path);
+  const from = await inside(root, req.body.path);
   if (from === root.path) throw new HttpError(400, "Cannot rename the root here");
   const isNote = (await fs.stat(from)).isFile();
   let to: string;
   if (req.body.newParent !== undefined) {
-    to = path.join(inside(root, req.body.newParent), path.basename(from));
-    if (to === from) return res.json({ path: req.body.path });
+    to = path.join(await inside(root, req.body.newParent), path.basename(from));
+    if (to === from) return res.json({ path: req.body.path, changed: [] });
     if (to.startsWith(from + path.sep)) throw new HttpError(400, "Cannot move a folder into itself");
   } else {
     const n = cleanName(req.body.name);
     to = path.join(path.dirname(from), isNote ? n.replace(/\.md$/i, "") + ".md" : n);
   }
-  if (existsSync(to) && to !== from) throw new HttpError(409, "Something with that name already exists");
-  await fs.rename(from, to);
+  if (existsSync(to) && to !== from && !(await sameFileNewCase(from, to))) throw new HttpError(409, "Something with that name already exists");
+  const changed = isNote ? await moveNote(root, from, to) : await moveFolder(root, from, to);
   const newRel = path.relative(root.path, to).split(path.sep).join("/");
   await remapPins(root.id, path.relative(root.path, from).split(path.sep).join("/"), newRel);
-  res.json({ path: newRel });
+  res.json({ path: newRel, changed: changed.map((n) => relOf(root, n)) });
 }));
 app.delete("/api/node", wrap(async (req, res) => {
   const root = await getRoot(req.query.root);
-  const p = inside(root, req.query.path);
+  const p = await inside(root, req.query.path);
   if (p === root.path) throw new HttpError(400, "Cannot delete the root");
   const rel = path.relative(root.path, p).split(path.sep).join("/");
   const meta = await moveToTrash(root, p, rel);
@@ -322,26 +362,27 @@ app.delete("/api/node", wrap(async (req, res) => {
 
 app.get("/api/file", wrap(async (req, res) => {
   const root = await getRoot(req.query.root);
-  const p = inside(root, req.query.path);
+  const p = await inside(root, req.query.path);
   res.json({ content: await fs.readFile(p, "utf8"), mtime: (await fs.stat(p)).mtimeMs });
 }));
 app.get("/api/stat", wrap(async (req, res) => {
   const root = await getRoot(req.query.root);
-  res.json({ mtime: (await fs.stat(inside(root, req.query.path))).mtimeMs });
+  res.json({ mtime: (await fs.stat(await inside(root, req.query.path))).mtimeMs });
 }));
 app.get("/api/download", wrap(async (req, res) => {
   const root = await getRoot(req.query.root);
-  const p = inside(root, req.query.path);
+  const p = await inside(root, req.query.path);
   res.download(p, path.basename(p));
 }));
 app.put("/api/file", wrap(async (req, res) => {
   const root = await getRoot(req.body.root);
-  const p = inside(root, req.body.path);
+  if (typeof req.body.content !== "string") throw new HttpError(400, "Nothing to save: the note's content is missing");
+  const p = await inside(root, req.body.path);
   if (!existsSync(p)) throw new HttpError(404, "Note no longer exists");
   const base = req.body.baseMtime, cur = (await fs.stat(p)).mtimeMs;
   if (typeof base === "number" && !req.body.force && Math.abs(cur - base) > 1)
     throw new HttpError(409, "This note changed on disk", { conflict: true, mtime: cur, content: await fs.readFile(p, "utf8") });
-  await fs.writeFile(p, String(req.body.content ?? ""));
+  await writeAtomic(p, req.body.content);
   res.json({ ok: true, mtime: (await fs.stat(p)).mtimeMs });
 }));
 
@@ -354,7 +395,7 @@ async function findSiteAsset(root: Root, urlPath: string): Promise<string | null
   for (let i = 0; i < 8; i++) {
     for (const sub of ["public", "static", "src/assets", ""]) {
       const cand = path.join(dir, sub, rel);
-      if (existsSync(cand) && (await fs.stat(cand)).isFile()) return cand;
+      if (existsSync(cand) && (await fs.stat(cand)).isFile() && within(await fs.realpath(dir), await fs.realpath(cand))) return cand;
     }
     const up = path.dirname(dir);
     if (up === dir) break;
@@ -365,18 +406,22 @@ async function findSiteAsset(root: Root, urlPath: string): Promise<string | null
 app.get("/api/asset", wrap(async (req, res) => {
   const root = await getRoot(req.query.root);
   const raw = String(req.query.path || "");
-  const p = raw.startsWith("/") ? await findSiteAsset(root, raw) : inside(root, raw);
+  const p = raw.startsWith("/") ? await findSiteAsset(root, raw) : await inside(root, raw);
   if (!p) throw new HttpError(404, "Asset not found");
-  res.type(mime.lookup(p) || "application/octet-stream");
+  const type = mime.lookup(p) || "application/octet-stream";
+  res.type(type);
+  if (!/^(image|video|audio)\/|^application\/pdf$|^text\/plain$/.test(type)) res.attachment(path.basename(p));
+  if (type !== "application/pdf") res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; font-src data:");
   res.setHeader("Cache-Control", "no-cache");
   res.send(await fs.readFile(p));
 }));
 app.put("/api/asset", wrap(async (req, res) => {
   const root = await getRoot(req.body.root);
-  const p = inside(root, req.body.path);
+  const p = await inside(root, req.body.path);
   if (!p.includes(path.sep + ASSETS + path.sep)) throw new HttpError(400, "Assets must live in a .assets folder");
+  if (typeof req.body.content !== "string") throw new HttpError(400, "Nothing to save: the file's content is missing");
   await fs.mkdir(path.dirname(p), { recursive: true });
-  await fs.writeFile(p, String(req.body.content));
+  await writeAtomic(p, req.body.content);
   res.json({ ok: true });
 }));
 
@@ -390,7 +435,7 @@ app.post("/api/upload", upload.single("file"), wrap(async (req, res) => {
     return res.json({ url: await putR2(f.buffer, unique, f.mimetype), name: f.originalname, mime: f.mimetype, remote: true });
   }
   const root = await getRoot(req.body.root);
-  const dir = path.join(inside(root, req.body.dir), ASSETS);
+  const dir = await inside(root, path.join(String(req.body.dir || ""), ASSETS));
   await fs.mkdir(dir, { recursive: true });
   await fs.writeFile(path.join(dir, unique), f.buffer);
   res.json({ url: `${ASSETS}/${unique}`, name: f.originalname, mime: f.mimetype, remote: false });
@@ -402,18 +447,19 @@ async function resolvePins(): Promise<NoteInfo[]> {
   for (const pin of cfg.pins || []) {
     const root = cfg.roots.find((r) => r.id === pin.root);
     if (!root) continue;
-    const abs = path.join(root.path, pin.path);
-    if (existsSync(abs)) out.push(await noteInfo(root, abs));
+    const abs = await inside(root, pin.path).catch(() => null);
+    if (abs && existsSync(abs)) out.push(await noteInfo(root, abs));
   }
   return out;
 }
 app.get("/api/pins", wrap(async (_req, res) => res.json(await resolvePins())));
 app.post("/api/pins", wrap(async (req, res) => {
-  const cfg = await loadConfig();
   const { root, path: p, pinned } = req.body as { root: string; path: string; pinned: boolean };
-  cfg.pins = (cfg.pins || []).filter((x) => !(x.root === root && x.path === p));
-  if (pinned) cfg.pins.unshift({ root, path: p });
-  await saveConfig(cfg);
+  if (pinned) await inside(await getRoot(root), p);
+  await updateConfig((cfg) => {
+    cfg.pins = (cfg.pins || []).filter((x) => !(x.root === root && x.path === p));
+    if (pinned) cfg.pins.unshift({ root, path: p });
+  });
   res.json({ ok: true });
 }));
 app.get("/api/overview", wrap(async (_req, res) => {
@@ -458,7 +504,88 @@ app.get("/api/search", wrap(async (req, res) => {
   res.json(hits.slice(0, 50).map(({ score, ...h }) => h));
 }));
 
-const LINK_RE = /(\]\()([^)\s]+)/g;
+const LINKS = [
+  /(\]\(\s*)(<[^>\n]+>|[^)\s]+)/g,
+  /^( {0,3}\[[^\]\n]+\]:\s*)(<[^>\n]+>|\S+)/gm,
+  /(<(?:img|a|source|video|audio)\b[^>]*?\s(?:src|href)\s*=\s*)("[^"]*"|'[^']*')/gi,
+];
+function mapLinks(text: string, change: (url: string) => string | null) {
+  return LINKS.reduce((t, re) => t.replace(re, (all: string, open: string, raw: string) => {
+    const quoted = /^(<.*>|".*"|'.*')$/.test(raw), next = change(quoted ? raw.slice(1, -1) : raw);
+    return next === null ? all : open + (quoted ? raw[0] + next + raw.at(-1) : next);
+  }), text);
+}
+function linkTarget(dir: string, url: string): { abs: string; tail: string } | null {
+  if (/^([a-z][a-z0-9+.-]*:|[/#?])/i.test(url)) return null;
+  const [, rel, tail] = url.match(/^([^?#]*)([\s\S]*)$/)!;
+  if (!rel) return null;
+  let name = rel; try { name = decodeURIComponent(rel); } catch {}
+  return { abs: path.resolve(dir, name), tail };
+}
+const linkTo = (dir: string, abs: string) => path.relative(dir, abs).split(path.sep)
+  .map((s) => encodeURIComponent(s).replace(/[()']/g, (c) => "%" + c.charCodeAt(0).toString(16))).join("/");
+const relOf = (root: Root, abs: string) => path.relative(root.path, abs).split(path.sep).join("/");
+const mentions = (text: string, file: string) => { const n = path.basename(file); return text.includes(n) || text.includes(encodeURIComponent(n)) || text.includes(encodeURI(n)); };
+
+async function sameFileNewCase(a: string, b: string) {
+  if (a.normalize().toLowerCase() !== b.normalize().toLowerCase()) return false;
+  const [x, y] = await Promise.all([fs.lstat(a), fs.lstat(b)]);
+  return x.ino === y.ino && x.dev === y.dev;
+}
+async function moveNote(root: Root, from: string, to: string): Promise<string[]> {
+  const oldDir = path.dirname(from), newDir = path.dirname(to);
+  if (oldDir === newDir) { await fs.rename(from, to); return []; }
+  const text = await fs.readFile(from, "utf8"), targets = new Set<string>();
+  mapLinks(text, (url) => { const t = linkTarget(oldDir, url); if (t && within(root.path, t.abs) && existsSync(t.abs)) targets.add(t.abs); return null; });
+  const mine: string[] = [];
+  for (const t of targets) if (within(path.join(oldDir, ASSETS), t) && (await fs.lstat(t)).isFile()) mine.push(t);
+  const shared = new Set<string>();
+  if (mine.length) for (const r of (await loadConfig()).roots) for (const note of await walkNotes(r.path)) {
+    if (note === from) continue;
+    const other = await fs.readFile(note, "utf8");
+    for (const f of mine) if (mentions(other, f)) shared.add(f);
+  }
+  const moved = new Map<string, string>([[from, to]]), copies: string[] = [];
+  try {
+    for (const f of mine) {
+      if (shared.has(f)) continue;
+      const dir = await inside(root, relOf(root, path.join(newDir, ASSETS))), ext = path.extname(f);
+      await fs.mkdir(dir, { recursive: true });
+      const dest = await uniquePath(dir, path.basename(f, ext), ext);
+      await fs.copyFile(f, dest, constants.COPYFILE_EXCL);
+      copies.push(dest); moved.set(f, dest);
+    }
+    await fs.rename(from, to);
+  } catch (e) { for (const c of copies) await fs.rm(c, { force: true }).catch(() => {}); throw e; }
+  const next = mapLinks(text, (url) => {
+    const t = linkTarget(oldDir, url);
+    if (!t || !targets.has(t.abs)) return null;
+    const abs = moved.get(t.abs) ?? t.abs;
+    return linkTarget(newDir, url)!.abs === abs ? null : linkTo(newDir, abs) + t.tail;
+  });
+  if (next !== text) await writeAtomic(to, next);
+  for (const f of moved.keys()) if (f !== from) await fs.rm(f).catch(() => {});
+  await fs.rmdir(path.join(oldDir, ASSETS)).catch(() => {});
+  return next === text ? [] : [to];
+}
+async function moveFolder(root: Root, from: string, to: string): Promise<string[]> {
+  await fs.rename(from, to);
+  const changed: string[] = [];
+  for (const note of await walkNotes(root.path)) {
+    const isMoved = within(to, note), oldDir = path.dirname(isMoved ? from + note.slice(to.length) : note), dir = path.dirname(note);
+    try {
+      const text = await fs.readFile(note, "utf8");
+      const next = mapLinks(text, (url) => {
+        const t = linkTarget(oldDir, url);
+        if (!t || !within(root.path, t.abs) || (!isMoved && !t.abs.includes(path.sep + ASSETS + path.sep))) return null;
+        const abs = within(from, t.abs) ? to + t.abs.slice(from.length) : t.abs;
+        return linkTarget(dir, url)!.abs === abs || !existsSync(abs) ? null : linkTo(dir, abs) + t.tail;
+      });
+      if (next !== text) { await writeAtomic(note, next); changed.push(note); }
+    } catch (e) { console.error(`Could not update the links in ${note}`, e); }
+  }
+  return changed;
+}
 async function walkNotes(dir: string, out: string[] = []) {
   for (const e of await fs.readdir(dir, { withFileTypes: true }).catch(() => [])) {
     if (e.name.startsWith(".")) continue;
@@ -468,12 +595,9 @@ async function walkNotes(dir: string, out: string[] = []) {
   return out;
 }
 function localAsset(root: Root, noteAbs: string, url: string): string | null {
-  if (/^[a-z][a-z0-9+.-]*:|^\/\//i.test(url) || url.startsWith("#")) return null;
-  let rel = url; try { rel = decodeURI(url); } catch {}
-  rel = rel.split(/[?#]/)[0];
-  if (!/(^|\/)\.assets\//.test(rel) || /\.excalidraw\.svg$/i.test(rel)) return null;
-  const abs = path.resolve(path.dirname(noteAbs), rel);
-  return abs.startsWith(root.path + path.sep) && existsSync(abs) ? abs : null;
+  const abs = linkTarget(path.dirname(noteAbs), url)?.abs;
+  if (!abs || !abs.includes(path.sep + ASSETS + path.sep) || /\.excalidraw\.svg$/i.test(abs)) return null;
+  return within(root.path, abs) && existsSync(abs) ? abs : null;
 }
 async function scanPending() {
   const files = new Map<string, { root: Root; notes: Set<string> }>();
@@ -481,9 +605,10 @@ async function scanPending() {
     if (!existsSync(root.path)) continue;
     for (const note of await walkNotes(root.path)) {
       const text = await fs.readFile(note, "utf8");
-      for (const m of text.matchAll(LINK_RE)) {
-        const abs = localAsset(root, note, m[2]);
-        if (!abs) continue;
+      const found = new Set<string>();
+      mapLinks(text, (url) => { const abs = localAsset(root, note, url); if (abs) found.add(abs); return null; });
+      for (const abs of found) {
+        if (!(await inside(root, relOf(root, abs)).catch(() => null))) continue;
         if (!files.has(abs)) files.set(abs, { root, notes: new Set() });
         files.get(abs)!.notes.add(note);
       }
@@ -515,16 +640,19 @@ app.post("/api/assets/upload", wrap(async (_req, res) => {
     for (const [abs, v] of files) if (urls.has(abs)) v.notes.forEach((n) => notes.set(n, v.root));
     for (const [note, root] of notes) {
       const text = await fs.readFile(note, "utf8");
-      const next = text.replace(LINK_RE, (all, open, url) => {
-        const abs = localAsset(root, note, url);
-        return abs && urls.has(abs) ? open + urls.get(abs) : all;
-      });
+      const next = mapLinks(text, (url) => { const abs = localAsset(root, note, url); return (abs && urls.get(abs)) ?? null; });
       if (next !== text) {
-        await fs.writeFile(note, next);
+        await writeAtomic(note, next);
         changed.push({ root: root.id, path: path.relative(root.path, note).split(path.sep).join("/") });
       }
     }
-    for (const abs of urls.keys()) await fs.rm(abs).catch(() => {});
+    const unused = new Set(urls.keys());
+    for (const r of (await loadConfig()).roots) for (const note of await walkNotes(r.path)) {
+      let text = await fs.readFile(note, "utf8");
+      for (const url of urls.values()) text = text.split(url).join("");
+      for (const abs of unused) if (mentions(text, abs)) unused.delete(abs);
+    }
+    for (const abs of unused) { const { root } = files.get(abs)!; await moveToTrash(root, abs, relOf(root, abs)).catch((e) => console.error(`Could not move ${abs} to the trash`, e)); }
     res.json({ uploaded: urls.size, failed, notesUpdated: changed.length, changed });
   } finally { uploading = false; }
 }));
@@ -535,9 +663,9 @@ app.post("/api/trash/:id/restore", wrap(async (req, res) => {
   const dir = path.join(TRASH_DIR, id);
   const meta: TrashMeta = JSON.parse(await fs.readFile(path.join(dir, "meta.json"), "utf8").catch(() => { throw new HttpError(404, "Not in the trash"); }));
   const root = await getRoot(meta.root).catch(() => { throw new HttpError(404, `The folder "${meta.rootName}" isn't in the sidebar any more — add it back first`); });
-  let target = inside(root, meta.path);
+  let target = await inside(root, meta.path);
   await fs.mkdir(path.dirname(target), { recursive: true });
-  if (existsSync(target)) { const ext = meta.type === "note" ? ".md" : ""; target = await uniquePath(path.dirname(target), path.basename(target, ext) + " (restored)", ext); }
+  if (existsSync(target)) { const ext = meta.type === "folder" ? "" : path.extname(target); target = await uniquePath(path.dirname(target), path.basename(target, ext) + " (restored)", ext); }
   await moveAny(path.join(dir, "item"), target);
   await fs.rm(dir, { recursive: true });
   res.json({ root: root.id, path: path.relative(root.path, target).split(path.sep).join("/"), type: meta.type });
@@ -560,18 +688,16 @@ app.get("/api/settings/r2", wrap(async (_req, res) => {
   res.json(publicR2(saved, null));
 }));
 app.put("/api/settings/r2", wrap(async (req, res) => {
-  const cfg = await loadConfig();
-  const b = req.body || {};
+  const b = req.body;
   const str = (v: unknown) => String(v ?? "").trim();
-  if (b.clear) { delete cfg.r2; await saveConfig(cfg); return res.json(publicR2(undefined, complete(envR2()) ? "env" : null)); }
-  const prev = cfg.r2;
+  if (b.clear) { await updateConfig((cfg) => { delete cfg.r2; }); return res.json(publicR2(undefined, complete(envR2()) ? "env" : null)); }
   const next: R2Cfg = {
     accountId: str(b.accountId), accessKeyId: str(b.accessKeyId), bucket: str(b.bucket),
     publicUrl: str(b.publicUrl), prefix: str(b.prefix) || "notes", endpoint: str(b.endpoint) || undefined,
-    secretAccessKey: str(b.secretAccessKey) || prev?.secretAccessKey || "",
+    secretAccessKey: str(b.secretAccessKey),
   };
   if (next.publicUrl && !/^https?:\/\//i.test(next.publicUrl)) next.publicUrl = "https://" + next.publicUrl;
-  cfg.r2 = next; await saveConfig(cfg);
+  await updateConfig((cfg) => { next.secretAccessKey ||= cfg.r2?.secretAccessKey || ""; cfg.r2 = next; });
   res.json(publicR2(next, complete(next) ? "app" : null));
 }));
 app.post("/api/settings/r2/test", wrap(async (req, res) => {
@@ -604,7 +730,7 @@ if (existsSync(dist)) {
 }
 
 app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  const status = err instanceof HttpError ? err.status : err?.code === "ENOENT" ? 404 : 500;
+  const status = err instanceof HttpError ? err.status : err?.code === "ENOENT" ? 404 : err?.code === "EEXIST" ? 409 : 500;
   if (status === 500) console.error(err);
   res.status(status).json({ error: err.message || "Server error", ...(err instanceof HttpError ? err.data : {}) });
 });

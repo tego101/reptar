@@ -10,6 +10,7 @@
 - **Nested folders** in a tree, with a Home dashboard: search across titles, text and tags, pinned notes, recents, tag browsing, and folder view with bulk move/delete.
 - **Comfortable writing**: a readable column, your choice of text size, font and line width (**Aa**), focus mode (⌘.), optional centred typing line, and on phones a format bar right above the keyboard.
 - **Rich editor** ([Tiptap](https://tiptap.dev)): `/` slash menu, floating format bar, tables, task lists, syntax-highlighted code, ⌘K links, outline panel, word count, paste-Markdown conversion.
+- **Move freely**: moving a note or folder keeps its images working. Files that only that note uses move along; links to shared ones are updated.
 - **Images you can resize**: S/M/L/Full presets or drag, plus alt text. Width is stored Obsidian-style: `![alt|300](src)`.
 - **Whiteboard** ([Excalidraw](https://excalidraw.com)): drawings are saved as editable `.excalidraw.svg` files that render as images everywhere.
 - **Local-first uploads.** Pasted/dropped files go to a hidden `.assets/` folder next to the note. One click on **Upload assets** pushes them to Cloudflare R2 and rewrites the links in your notes.
@@ -56,6 +57,8 @@ reptar status | start | stop | restart | rebuild | logs | uninstall
 - It can read and write any folder you add. Do **not** expose it to the public internet or bind it to `0.0.0.0` on an untrusted network.
 - Your R2 secret is stored in `~/.reptar/config.json` (mode `600`), is never sent back to the browser, and is never written into your notes.
 
+- Attachments are served sandboxed, HTML files always download instead of opening, and symlinks that lead out of a notes folder are refused.
+
 Settings: `HOST`, `ALLOWED_HOSTS` — see [`.env.example`](.env.example).
 
 ### Using it on your phone
@@ -65,6 +68,8 @@ Install Tailscale on the phone and open `http://<your-mac>:7777` (the MagicDNS n
 ```bash
 tailscale serve --bg 7777     # then open https://<machine>.<tailnet>.ts.net
 ```
+
+**Headscale or your own domain:** only `*.ts.net`, `*.local`, `localhost`, this machine's hostname and its IP addresses are trusted by default. Any other name gets a 403 until you add it, for example `ALLOWED_HOSTS=notes.example.com` in `.env`, then restart.
 
 Already serving something else? Check `tailscale serve status` first, because that command replaces it. Use another port instead: `tailscale serve --bg --https=8443 7777`, then open `https://<machine>.<tailnet>.ts.net:8443`.
 
@@ -83,7 +88,7 @@ Already serving something else? Check `tailscale serve status` first, because th
 
 1. Create an R2 bucket, enable public access (or a custom domain), and create an API token with Object Read & Write.
 2. In Reptar click the **gear** icon, fill in account ID, keys, bucket, and public URL, then **Test connection**.
-3. Add images normally. When ready, click **Upload assets** in the sidebar. Files are uploaded once, links in all referencing notes are rewritten, and local copies are removed. Drawings stay local on purpose.
+3. Add images normally. When ready, click **Upload assets** in the sidebar. Files are uploaded once, links in all referencing notes are rewritten, and local copies go to the Trash (a file that a note still mentions some other way stays where it is). Drawings stay local on purpose.
 
 Environment variables (`R2_*`) work too; in-app settings take priority. Without R2, everything still works with local assets.
 
@@ -113,6 +118,10 @@ npm run dev      # API on :7777 + Vite with HMR
 npm test         # API + offline-sync tests (real server with a temp config, mock S3)
 npx tsc --noEmit
 ```
+
+The dev server listens on `localhost` only. `DEV_HOST=0.0.0.0 npm run dev` opens it to your network. **Reptar has no login, so anyone who can reach that port can read and write files on this machine.** Only do that on a network you trust.
+
+Every push runs the type check, build and tests on Linux and macOS.
 
 Stack: Vite, React 18, TypeScript, Express 5, Tiptap 3, Excalidraw, AWS SDK v3 (S3 API for R2).
 

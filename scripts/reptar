@@ -62,9 +62,7 @@ case "$cmd" in
   install)
     [ -d "$APP_DIR/node_modules" ] || (cd "$APP_DIR" && npm install)
     [ -d "$APP_DIR/dist" ] || (cd "$APP_DIR" && npm run build)
-    is_loaded && launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
-    write_plist
-    launchctl bootstrap "$DOMAIN" "$PLIST"
+    reload_service
     mkdir -p "$HOME/.local/bin" && ln -sf "$APP_DIR/scripts/reptar" "$HOME/.local/bin/reptar"
     if wait_up; then echo "Reptar is running → http://localhost:$PORT (starts automatically at login)"
     else echo "Installed, but it didn't respond yet. Check: reptar logs" >&2; fi

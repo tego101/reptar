@@ -31,7 +31,7 @@ const resolveSrc = (src: string) => {
 };
 export const imageUrls = (root: string, notePath: string, content: string) =>
   [...content.matchAll(/!\[[^\]]*\]\(([^)\s]+)/g)].map((m) => m[1]).filter((u) => !isRemote(u)).map((u) => hrefUrl(u, root, notePath));
-const safeDecode = (s: string) => { try { return decodeURI(s); } catch { return s; } };
+const safeDecode = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
 const hrefUrl = (href: string, root: string, notePath: string) =>
   isRemote(href) ? href : isSiteRoot(href) ? assetUrl(root, href) : assetUrl(root, joinPath(dirname(notePath), safeDecode(href)));
 const looksLikeMarkdown = (t: string) =>
@@ -291,7 +291,7 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
           const href = (e.target as HTMLElement).closest("a")?.getAttribute("href");
           if (!href || !(e.metaKey || e.ctrlKey)) return false;
           e.preventDefault();
-          window.open(hrefUrl(href, live.current.root, live.current.path), "_blank");
+          window.open(hrefUrl(href, live.current.root, live.current.path), "_blank", "noopener");
           return true;
         },
       },
@@ -377,7 +377,7 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
     if (draw.pos !== null && draw.oldSrc) {
       const node = editor.state.doc.nodeAt(draw.pos);
       if (node) editor.view.dispatch(editor.state.tr.setNodeMarkup(draw.pos, undefined, { ...node.attrs, src: rel }));
-      api.remove(root, joinPath(dir, decodeURI(draw.oldSrc))).catch(() => {});
+      api.remove(root, joinPath(dir, safeDecode(draw.oldSrc))).catch(() => {});
     } else {
       editor.chain().focus().insertContent({ type: "image", attrs: { src: rel, alt: "drawing" } }).run();
     }

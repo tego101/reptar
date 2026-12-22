@@ -184,9 +184,12 @@ export default function App() {
     document.title = t ? `${t} — Reptar` : "Reptar";
   }, [selected?.path]);
 
-  const remap = (root: string, from: string, to: string) =>
-    setSelected((s) => s && s.root === root && (s.path === from || s.path.startsWith(from + "/"))
-      ? { ...s, path: to + s.path.slice(from.length) } : s);
+  const remap = (root: string, from: string, to: string, changed: string[] = []) =>
+    setSelected((s) => {
+      if (!s || s.root !== root) return s;
+      const path = s.path === from || s.path.startsWith(from + "/") ? to + s.path.slice(from.length) : s.path;
+      return changed.includes(path) ? { ...s, path, fresh: false, key: ++keySeq.n } : path === s.path ? s : { ...s, path };
+    });
   const isInside = (root: string, path: string) => selected && selected.root === root && (selected.path === path || selected.path.startsWith(path + "/"));
 
   const actions: Actions = {
@@ -207,7 +210,7 @@ export default function App() {
       try {
         await flushNotes();
         const r = await api.rename(root, path, name);
-        remap(root, path, r.path); await refreshTree(root); refreshPins();
+        remap(root, path, r.path, r.changed); await refreshTree(root); refreshPins();
         setFolderView((f) => f && f.root === root && (f.path === path || f.path.startsWith(path + "/")) ? { root, path: r.path + f.path.slice(path.length) } : f);
         if (expanded.has(`${root}:${path}`)) { const s = new Set(expanded); s.delete(`${root}:${path}`); s.add(`${root}:${r.path}`); persistExpanded(s); }
       } catch (e) { fail(e); }
@@ -228,7 +231,7 @@ export default function App() {
       try {
         await flushNotes();
         const r = await api.move(root, path, newParent);
-        remap(root, path, r.path); await refreshTree(root); expand(`${root}:${newParent}`); refreshPins();
+        remap(root, path, r.path, r.changed); await refreshTree(root); expand(`${root}:${newParent}`); refreshPins();
       } catch (e) { fail(e); }
     },
     openFolder: (root, path) => {
@@ -254,7 +257,7 @@ export default function App() {
       for (const path of paths) {
         if (dirname(path) === dest) continue;
         const r = await api.move(root, path, dest);
-        remap(root, path, r.path);
+        remap(root, path, r.path, r.changed);
       }
       await refreshTree(root); expand(`${root}:${dest}`); refreshPins();
     } catch (e) { fail(e); }
