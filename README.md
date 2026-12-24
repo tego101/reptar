@@ -13,7 +13,7 @@
 - **Move freely**: moving a note or folder keeps its images working. Files that only that note uses move along; links to shared ones are updated.
 - **Images you can resize**: S/M/L/Full presets or drag, plus alt text. Width is stored Obsidian-style: `![alt|300](src)`.
 - **Whiteboard** ([Excalidraw](https://excalidraw.com)): drawings are saved as editable `.excalidraw.svg` files that render as images everywhere.
-- **Local-first uploads.** Pasted/dropped files go to a hidden `.assets/` folder next to the note. One click on **Upload assets** pushes them to Cloudflare R2 and rewrites the links in your notes.
+- **Image uploads.** Paste, drop or pick an image and it goes straight to Cloudflare R2. Without R2 (or when it can't be reached), images are saved in a hidden `.assets/` folder next to the note, and one click on **Upload assets** sends them later and rewrites the links.
 - **Safe by default.** Deleted notes go to a 30-day Trash with Undo. If a note changes on disk while you have unsaved edits (git, sync, another tab), Reptar shows a conflict banner instead of overwriting. Notes the visual editor can't round-trip faithfully (MDX, raw HTML) open in Markdown source mode, and a note you merely open is never rewritten.
 - **Works offline.** Your notes are kept on the device. Lose the connection and you can still read, search, edit and create; changes sync when you're back. See [Offline](#offline).
 - Dark mode and a warm paper-yellow light mode, installable on phones as a PWA, responsive layout.
@@ -88,7 +88,8 @@ Already serving something else? Check `tailscale serve status` first, because th
 
 1. Create an R2 bucket, enable public access (or a custom domain), and create an API token with Object Read & Write.
 2. In Reptar click the **gear** icon, fill in account ID, keys, bucket, and public URL, then **Test connection**.
-3. Add images normally. When ready, click **Upload assets** in the sidebar. Files are uploaded once, links in all referencing notes are rewritten, and local copies go to the Trash (a file that a note still mentions some other way stays where it is). Drawings stay local on purpose.
+3. Add images normally: they upload to your bucket right away. They're public to anyone with the link, and photos keep their metadata, including location.
+4. Other attachments, and images saved locally, wait for **Upload assets** in the sidebar. Files are uploaded once, links in all referencing notes are rewritten, and local copies go to the Trash (a file that a note still mentions some other way stays where it is). Drawings stay local on purpose.
 
 Environment variables (`R2_*`) work too; in-app settings take priority. Without R2, everything still works with local assets.
 

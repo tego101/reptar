@@ -98,7 +98,7 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
   const [status, setStatus] = useState<"saved" | "saving" | "error">("saved");
   const [errMsg, setErrMsg] = useState("");
   const [draw, setDraw] = useState<DrawState>(null);
-  const [busy, setBusy] = useState(false);
+  const [uploads, setUploads] = useState(0);
   const fileInput = useRef<HTMLInputElement>(null);
   const edRef = useRef<any>(null);
   const acts = useRef({ pickFile: () => {}, newDrawing: () => {}, openDrawing: (_s: string, _p: number) => {} });
@@ -218,18 +218,38 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
     } catch (e: any) { setErrMsg(e.message); setStatus("error"); }
   }
 
-  async function uploadFiles(files: File[], pos?: number) {
-    setBusy(true);
+  async function uploadFiles(files: File[], dropPos?: number) {
+    const ed = edRef.current;
+    if (!ed || !files.length) return;
+    let pos = dropPos ?? ed.state.selection.to, moved = false;
+    const track = ({ transaction: tr }: any) => { pos = tr.mapping.map(pos, 1); if (tr.docChanged || tr.selectionSet) moved = true; };
+    ed.on("transaction", track);
+    setUploads((n) => n + 1);
     try {
       for (const f of files) {
-        const res = await api.upload(f, "local", root, dirname(path));
-        const node = f.type.startsWith("image/")
-          ? { type: "image", attrs: { src: res.url, alt: f.name } }
-          : { type: "text", text: f.name, marks: [{ type: "link", attrs: { href: res.url } }] };
-        editor?.chain().focus().insertContentAt(pos ?? editor.state.selection.to, node).run();
+        const image = f.type.startsWith("image/");
+        const res = await api.upload(f, image && r2 ? "r2" : "local", root, dirname(live.current.path));
+        const label = f.name.replace(/[[\]|\\]/g, " ").trim() || "file";
+        const md = `${image ? "!" : ""}[${label}](${res.url})`;
+        if (ed.isDestroyed) {
+          const note = await api.read(live.current.root, live.current.path);
+          await api.write(live.current.root, live.current.path, `${note.content.trimEnd()}\n\n${md}\n`, note.mtime);
+        } else if (modeRef.current === "source") {
+          srcRef.current = `${srcRef.current.trimEnd()}\n\n${md}\n`; setSrcText(srcRef.current); queueSave();
+        } else {
+          const node = image
+            ? { type: "image", attrs: { src: res.url, alt: label } }
+            : { type: "text", text: label, marks: [{ type: "link", attrs: { href: res.url } }] };
+          if (moved) {
+            ed.commands.insertContentAt(pos, node, { updateSelection: false });
+            ed.state.doc.descendants((n: any, at: number) => { if (n.attrs.src === res.url) pos = at + n.nodeSize; });
+          }
+          else { ed.chain().focus().insertContentAt(pos, node).run(); pos = ed.state.selection.to; moved = false; }
+        }
+        if (res.error) flash("Couldn't reach R2, so the image was saved locally. Use Upload assets to try again.");
       }
     } catch (e: any) { alert("Upload failed: " + e.message); }
-    finally { setBusy(false); }
+    finally { ed.off("transaction", track); setUploads((n) => n - 1); }
   }
 
   function centreLine(ed: any) {
@@ -434,7 +454,7 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
         <B icon="link" label="Link (⌘K)" active={editor.isActive("link")} onClick={() => editLink(editor)} />
         {editor.isActive("link") && <B icon="open" label="Open this link (⌘-click)" onClick={() => window.open(hrefUrl(editor.getAttributes("link").href || "", root, path), "_blank", "noopener")} />}
         <B icon="table" label="Insert table" onClick={() => c().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()} />
-        <B icon="upload" label="Attach file (saved locally — push to R2 with Upload assets)" onClick={() => fileInput.current?.click()} />
+        <B icon="upload" label={r2 ? "Add image or file (images go to R2)" : "Add image or file"} onClick={() => fileInput.current?.click()} />
         <B icon="draw" label="New drawing (Excalidraw)" onClick={() => setDraw({ svg: null, pos: null, oldSrc: null })} />
         <B icon="list" label="Outline" active={outlineOpen} onClick={toggleOutline} />
         </>}
@@ -444,7 +464,7 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
         <input ref={fileInput} type="file" multiple hidden onChange={(e) => { uploadFiles([...(e.target.files || [])]); e.target.value = ""; }} />
         </div>
         <div className="bar-end">
-        {busy && <span className="muted">Saving file…</span>}
+        {uploads > 0 && <span className="muted">Uploading…</span>}
         {notice && <span className="muted small">{notice}</span>}
         <span className={"status " + status} title={errMsg}>{status === "saved" ? (off.offline || off.pending ? "Saved on this device" : "Saved") : status === "saving" ? "Saving…" : conflict ? "Conflict" : "Save failed"}</span>
         <WritingMenu value={writing} set={setWriting} info={`${stats.words.toLocaleString()} words · ${stats.chars.toLocaleString()} characters · ${Math.max(1, Math.round(stats.words / 220))} min read`} />

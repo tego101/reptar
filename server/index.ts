@@ -82,11 +82,11 @@ async function getR2() {
   return r2Cache.val;
 }
 
-async function putR2(body: Buffer, filename: string, contentType: string) {
+async function putR2(body: Buffer, filename: string, contentType: string, abortSignal?: AbortSignal) {
   const r2 = await getR2();
   if (!r2) throw new HttpError(400, "R2 is not configured — open Settings (gear icon) to add it");
   const key = `${r2.prefix}/${new Date().toISOString().slice(0, 7)}/${filename}`;
-  await r2.client.send(new PutObjectCommand({ Bucket: r2.bucket, Key: key, Body: body, ContentType: contentType }));
+  await r2.client.send(new PutObjectCommand({ Bucket: r2.bucket, Key: key, Body: body, ContentType: contentType }), { abortSignal });
   return `${r2.pub}/${key}`;
 }
 
@@ -431,14 +431,16 @@ app.post("/api/upload", upload.single("file"), wrap(async (req, res) => {
   const ext = path.extname(f.originalname) || (mime.extension(f.mimetype) ? "." + mime.extension(f.mimetype) : "");
   const stem = path.basename(f.originalname, path.extname(f.originalname)).replace(/[^\w.-]+/g, "-").slice(0, 60) || "file";
   const unique = `${stem}-${crypto.randomBytes(3).toString("hex")}${ext}`;
+  let error: string | undefined;
   if (req.body.target === "r2") {
-    return res.json({ url: await putR2(f.buffer, unique, f.mimetype), name: f.originalname, mime: f.mimetype, remote: true });
+    try { return res.json({ url: await putR2(f.buffer, unique, f.mimetype, AbortSignal.timeout(90_000)), name: f.originalname, mime: f.mimetype, remote: true }); }
+    catch (e: any) { error = e.message || String(e); }
   }
   const root = await getRoot(req.body.root);
   const dir = await inside(root, path.join(String(req.body.dir || ""), ASSETS));
   await fs.mkdir(dir, { recursive: true });
   await fs.writeFile(path.join(dir, unique), f.buffer);
-  res.json({ url: `${ASSETS}/${unique}`, name: f.originalname, mime: f.mimetype, remote: false });
+  res.json({ url: `${ASSETS}/${unique}`, name: f.originalname, mime: f.mimetype, remote: false, error });
 }));
 
 async function resolvePins(): Promise<NoteInfo[]> {

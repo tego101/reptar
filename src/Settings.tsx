@@ -49,7 +49,7 @@ export default function Settings({ onClose, onSaved }: { onClose: () => void; on
         <div className="modal-head"><strong>Cloudflare R2</strong><button className="icon-btn" onClick={onClose}><Icon name="x" /></button></div>
         <div className="pad col settings-body">
           <p className="muted small" style={{ margin: 0 }}>
-            Files you add to notes are stored locally first. <b>Upload assets</b> then sends them to this bucket and rewrites the links.
+            Images you add to notes upload straight to this bucket. Other files, and images added while R2 can't be reached, stay local until you use <b>Upload assets</b>.
             Create an API token in Cloudflare → R2 → <i>Manage API tokens</i> with <b>Object Read &amp; Write</b>, and make the bucket public (r2.dev URL or custom domain).
           </p>
           {cur?.source === "env" && <div className="note-box">Currently using values from the server's <code>.env</code> file. Saving here overrides them.</div>}

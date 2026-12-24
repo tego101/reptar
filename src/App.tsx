@@ -312,7 +312,7 @@ export default function App() {
         </div>
         <Sidebar roots={roots} trees={trees} selected={selected} actions={actions} expanded={expanded} toggle={toggle}
           renaming={renaming} setRenaming={setRenaming} filter={filter} sort={sort} pinned={pinned} />
-        <button className="side-foot muted small" onClick={() => setSettings(true)}>{config?.r2 ? "R2 ready — files stay local until you upload assets" : "R2 not configured — click to set up"}</button>
+        <button className="side-foot muted small" onClick={() => setSettings(true)}>{config?.r2 ? "R2 ready — new images upload automatically" : "R2 not configured — click to set up"}</button>
       </aside>
       <div className="scrim" onClick={() => setSideOpen(false)} />
       <main className="main">

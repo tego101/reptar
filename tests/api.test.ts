@@ -134,6 +134,26 @@ test("R2: settings never echo the secret; Test connection and Upload assets work
   assert.equal(mockLog.filter((l) => l.startsWith("PUT") && l.includes("pic-1")).length, 1);
 });
 
+test("images upload straight to R2, and are kept locally when R2 can't be reached", async () => {
+  const send = async () => {
+    const f = new FormData();
+    f.append("target", "r2"); f.append("root", root); f.append("dir", "sub"); f.append("file", new Blob(["PNGDATA"], { type: "image/png" }), "shot.png");
+    return (await fetch(`${base}/api/upload`, { method: "POST", body: f })).json() as any;
+  };
+  const cfg = { accountId: "acc", accessKeyId: "AKIA", secretAccessKey: "topsecret", bucket: "bkt", publicUrl: "cdn.example.com", prefix: "notes" };
+  await api("PUT", "/api/settings/r2", { ...cfg, endpoint: `http://127.0.0.1:${mockPort}` });
+  const up = await send();
+  assert.equal(up.remote, true);
+  assert.match(up.url, /^https:\/\/cdn\.example\.com\/notes\/\d{4}-\d{2}\/shot-[0-9a-f]{6}\.png$/);
+  assert.ok(mockLog.some((l) => l.startsWith("PUT") && l.includes("/shot-")));
+
+  await api("PUT", "/api/settings/r2", { ...cfg, endpoint: `http://127.0.0.1:${await freePort()}` });
+  const kept = await send();
+  assert.equal(kept.remote, false);
+  assert.ok(kept.error);
+  assert.equal(fs.readFileSync(path.join(site, "src", "content", "posts", "sub", kept.url), "utf8"), "PNGDATA");
+});
+
 test("note previews keep real text (numbers, no repeated title, no list markers)", async () => {
   const p = (await mk("", "note", "Preview", "---\ntags: [food]\n---\n\n# Sourdough\n\n500g flour, **350g** water.\n\n- [x] done item\n- 2nd item\n")).json.path;
   const ov = (await api("GET", "/api/overview")).json;

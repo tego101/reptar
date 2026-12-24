@@ -181,7 +181,7 @@ export const api = {
   upload: (file: File, target: "r2" | "local", root: string, dir: string) => {
     const f = new FormData();
     f.append("target", target); f.append("root", root); f.append("dir", dir); f.append("file", file);
-    return req<{ url: string; name: string; mime: string; remote: boolean }>("/api/upload", { method: "POST", body: f });
+    return req<{ url: string; name: string; mime: string; remote: boolean; error?: string }>("/api/upload", { method: "POST", body: f });
   },
 };
 
