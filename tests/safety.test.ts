@@ -172,3 +172,38 @@ test("Upload assets updates <img> tags, and keeps or trashes the local files", a
   assert.equal((await api("POST", `/api/trash/${item.id}/restore`)).status, 200);
   assert.equal(read("U/.assets/tag-1.png"), "TAG");
 });
+
+test("invalid trash ids can't wipe the trash directory", async () => {
+  write("KeepTrash.md", "keep");
+  const del = await api("DELETE", `/api/node?${q("KeepTrash.md")}`);
+  assert.ok(del.json.trashId);
+  assert.equal((await api("DELETE", "/api/trash/...")).status, 400);
+  assert.equal((await api("POST", "/api/trash/.../restore")).status, 400);
+  assert.ok((await api("GET", "/api/trash")).json.some((t: any) => t.id === del.json.trashId));
+});
+
+test("directory requests fail cleanly and assets support Range requests", async () => {
+  write("DirCheck/.assets/clip.bin", "0123456789");
+  assert.equal((await api("GET", `/api/file?${q("DirCheck")}`)).status, 400);
+  assert.equal((await api("GET", `/api/asset?${q("DirCheck")}`)).status, 404);
+  const partial = await fetch(`${base}/api/asset?${q("DirCheck/.assets/clip.bin")}`, { headers: { Range: "bytes=2-5" } });
+  assert.equal(partial.status, 206);
+  assert.equal(await partial.text(), "2345");
+});
+
+test("batch R2 upload disambiguates duplicate basenames across folders", async () => {
+  const uploadedUrls: string[] = [];
+  const addr = mock.address() as net.AddressInfo;
+  await api("PUT", "/api/settings/r2", { accountId: "a", accessKeyId: "k", secretAccessKey: "s", bucket: "b", publicUrl: "https://cdn.example.com", endpoint: `http://127.0.0.1:${addr.port}` });
+  write("D1/.assets/same.png", "ONE"); write("D1/One.md", "![a](.assets/same.png)\n");
+  write("D2/.assets/same.png", "TWO"); write("D2/Two.md", "![b](.assets/same.png)\n");
+  const up = await api("POST", "/api/assets/upload");
+  assert.equal(up.status, 200);
+  assert.equal(up.json.uploaded, 2);
+  const u1 = read("D1/One.md").match(/\((https:\/\/[^)]+)\)/)?.[1];
+  const u2 = read("D2/Two.md").match(/\((https:\/\/[^)]+)\)/)?.[1];
+  assert.ok(u1 && u2 && u1 !== u2, `Expected distinct URLs, got ${u1} and ${u2}`);
+  uploadedUrls.push(u1, u2);
+  assert.equal(has("D1/.assets"), false);
+  assert.equal(has("D2/.assets"), false);
+});

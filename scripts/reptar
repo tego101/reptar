@@ -8,17 +8,26 @@ done
 APP_DIR="$(cd -P "$(dirname "$SRC")/.." && pwd)"
 
 LABEL="dev.reptar"
-PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+PORT="${PORT:-7777}"
+OS="$(uname -s)"
+find_node() { command -v node || { echo "node not found in PATH" >&2; return 1; }; }
+
+case "$OS" in
+Darwin)
+SERVICE_FILE="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$HOME/Library/Logs/reptar.log"
 DOMAIN="gui/$(id -u)"
-PORT="${PORT:-7777}"
-
+check_system() { :; }
 is_loaded() { launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; }
+service_pid() { launchctl print "$DOMAIN/$LABEL" | awk '/^[[:space:]]*pid =/{print $3}'; }
+stop_service() { launchctl bootout "$DOMAIN/$LABEL"; }
+forget_service() { :; }
+show_logs() { touch "$LOG"; tail -n 50 -f "$LOG"; }
 
-write_plist() {
-  local node; node="$(command -v node)" || { echo "node not found in PATH" >&2; exit 1; }
-  mkdir -p "$(dirname "$PLIST")" "$(dirname "$LOG")"
-  cat > "$PLIST" <<PL
+write_service() {
+  local node; node="$(find_node)" || exit 1
+  mkdir -p "$(dirname "$SERVICE_FILE")" "$(dirname "$LOG")"
+  cat > "$SERVICE_FILE" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -47,9 +56,56 @@ reload_service() {
     launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
     for _ in $(seq 1 50); do is_loaded || break; sleep 0.2; done   # launchctl bootout is asynchronous
   fi
-  write_plist
-  launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null || { sleep 1; launchctl bootstrap "$DOMAIN" "$PLIST"; }
+  write_service
+  launchctl bootstrap "$DOMAIN" "$SERVICE_FILE" 2>/dev/null || { sleep 1; launchctl bootstrap "$DOMAIN" "$SERVICE_FILE"; }
 }
+;;
+Linux)
+UNIT="reptar.service"
+SERVICE_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$UNIT"
+LOG="journalctl --user -u reptar"
+check_system() {
+  systemctl --user show-environment >/dev/null 2>&1 && return
+  echo "Reptar needs systemd user services, and 'systemctl --user' isn't working here." >&2
+  echo "Log in as your normal user (not through sudo or su), or start Reptar with 'npm start' under your own supervisor." >&2
+  exit 1
+}
+is_loaded() { systemctl --user is-active --quiet "$UNIT"; }
+service_pid() { systemctl --user show -p MainPID --value "$UNIT"; }
+stop_service() { systemctl --user stop "$UNIT"; }
+forget_service() { systemctl --user disable "$UNIT" >/dev/null 2>&1 || true; }
+show_logs() { journalctl --user -u "$UNIT" -n 50 -f; }
+unit_arg() { printf '%s' "$1" | sed -e 's/[\\"]/\\&/g' -e 's/%/%%/g'; }
+unit_cmd() { printf '"%s"' "$(unit_arg "$1" | sed 's/\$/$$/g')"; }
+
+write_service() {
+  local node; node="$(find_node)" || exit 1
+  mkdir -p "$(dirname "$SERVICE_FILE")"
+  cat > "$SERVICE_FILE" <<UN
+[Unit]
+Description=Reptar notes
+
+[Service]
+WorkingDirectory=$(printf '%s' "$APP_DIR" | sed 's/%/%%/g')
+ExecStart=$(unit_cmd "$node") $(unit_cmd "$APP_DIR/node_modules/tsx/dist/cli.mjs") $(unit_cmd "$APP_DIR/server/index.ts")
+Environment="PATH=$(unit_arg "$(dirname "$node"):/usr/local/bin:/usr/bin:/bin")" NODE_ENV=production
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+UN
+}
+
+reload_service() {
+  write_service
+  systemctl --user daemon-reload
+  systemctl --user enable "$UNIT" >/dev/null 2>&1
+  systemctl --user restart "$UNIT"
+}
+;;
+*) echo "This script supports macOS and Linux. On Windows, use scripts\\reptar.cmd instead." >&2; exit 1 ;;
+esac
 
 wait_up() {
   for _ in $(seq 1 30); do
@@ -58,37 +114,43 @@ wait_up() {
 }
 
 cmd="${1:-help}"
+case "$cmd" in install|uninstall|start|stop|restart|rebuild|status) check_system ;; esac
 case "$cmd" in
   install)
     [ -d "$APP_DIR/node_modules" ] || (cd "$APP_DIR" && npm install)
     [ -d "$APP_DIR/dist" ] || (cd "$APP_DIR" && npm run build)
     reload_service
     mkdir -p "$HOME/.local/bin" && ln -sf "$APP_DIR/scripts/reptar" "$HOME/.local/bin/reptar"
+    if [ "$OS" = Linux ] && [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]; then
+      echo "Tip: to keep Reptar running while you're logged out (a home server, for example), run: loginctl enable-linger"
+    fi
     if wait_up; then echo "Reptar is running → http://localhost:$PORT (starts automatically at login)"
     else echo "Installed, but it didn't respond yet. Check: reptar logs" >&2; fi
     case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "Tip: add ~/.local/bin to your PATH to use 'reptar' anywhere." ;; esac ;;
   uninstall)
-    is_loaded && launchctl bootout "$DOMAIN/$LABEL" || true
-    rm -f "$PLIST" "$HOME/.local/bin/reptar"
+    is_loaded && stop_service || true
+    forget_service
+    rm -f "$SERVICE_FILE" "$HOME/.local/bin/reptar"
+    [ "$OS" = Linux ] && systemctl --user daemon-reload
     echo "Service removed (your notes and ~/.reptar are untouched)." ;;
   start)
-    [ -f "$PLIST" ] || { echo "Not installed. Run: reptar install" >&2; exit 1; }
+    [ -f "$SERVICE_FILE" ] || { echo "Not installed. Run: reptar install" >&2; exit 1; }
     reload_service
     wait_up && echo "Running → http://localhost:$PORT" || { echo "Not responding; see: reptar logs" >&2; exit 1; } ;;
   stop)
-    is_loaded && launchctl bootout "$DOMAIN/$LABEL" && echo "Stopped (will start again at next login; 'reptar start' to resume)." || echo "Not running." ;;
+    is_loaded && stop_service && echo "Stopped (will start again at next login; 'reptar start' to resume)." || echo "Not running." ;;
   restart)
-    [ -f "$PLIST" ] || { echo "Not installed. Run: reptar install" >&2; exit 1; }
+    [ -f "$SERVICE_FILE" ] || { echo "Not installed. Run: reptar install" >&2; exit 1; }
     reload_service
     wait_up && echo "Restarted → http://localhost:$PORT" || { echo "Not responding; see: reptar logs" >&2; exit 1; } ;;
   rebuild)
     (cd "$APP_DIR" && npm run build) && "$0" restart ;;
   status)
     if is_loaded; then
-      pid="$(launchctl print "$DOMAIN/$LABEL" | awk '/^[[:space:]]*pid =/{print $3}')"
+      pid="$(service_pid)"
       if curl -fs "http://127.0.0.1:$PORT/api/config" >/dev/null 2>&1; then echo "running (pid ${pid:-?}) → http://localhost:$PORT"; else echo "loaded but not responding (pid ${pid:-none}) — see: reptar logs"; fi
-    else echo "stopped$([ -f "$PLIST" ] && echo ' (installed; starts at login)' || echo ' (not installed)')"; fi ;;
-  logs) touch "$LOG"; tail -n 50 -f "$LOG" ;;
+    else echo "stopped$([ -f "$SERVICE_FILE" ] && echo ' (installed; starts at login)' || echo ' (not installed)')"; fi ;;
+  logs) show_logs ;;
   *) cat <<H
 Usage: reptar <command>
   install     register as a login service and start it

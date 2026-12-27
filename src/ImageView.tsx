@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { NodeViewProps, NodeViewWrapper } from "@tiptap/react";
 import { Icon } from "./Icon";
 
@@ -11,20 +11,31 @@ export default function ImageView({ node, updateAttributes, selected, deleteNode
   const [live, setLive] = useState<number | null>(null);
   const [broken, setBroken] = useState(false);
   const [altDraft, setAltDraft] = useState<string | null>(null);
+  const cleanupResize = useRef<(() => void) | null>(null);
+  useEffect(() => setBroken(false), [src]);
+  useEffect(() => () => { cleanupResize.current?.(); }, []);
   const isDrawing = /\.excalidraw\.svg$/i.test(src || "");
   const w = live ?? width;
 
   function startResize(e: React.PointerEvent) {
     e.preventDefault(); e.stopPropagation();
+    cleanupResize.current?.();
     const el = imgRef.current!, startX = e.clientX, startW = el.getBoundingClientRect().width;
     const max = (el.closest(".ProseMirror") as HTMLElement | null)?.clientWidth ?? 2000;
     let cur = startW;
     const move = (ev: PointerEvent) => { cur = Math.max(60, Math.min(max, startW + ev.clientX - startX)); setLive(cur); };
-    const up = () => {
-      window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up);
-      updateAttributes({ width: Math.round(cur) }); setLive(null);
+    const stop = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", cancel);
+      cleanupResize.current = null;
     };
-    window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
+    const up = () => { stop(); updateAttributes({ width: Math.round(cur) }); setLive(null); };
+    const cancel = () => { stop(); setLive(null); };
+    cleanupResize.current = stop;
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", cancel);
   }
 
   return (

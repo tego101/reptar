@@ -6,6 +6,11 @@ export default function TrashDialog({ onClose, onRestored, onError }: { onClose:
   const [items, setItems] = useState<TrashItem[] | null>(null);
   const load = () => api.trash().then(setItems).catch(onError);
   useEffect(() => { load(); }, []);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
 
   async function restore(t: TrashItem) {
     try { await api.restore(t.id); onRestored(t.root); await load(); } catch (e) { onError(e); }
@@ -21,7 +26,7 @@ export default function TrashDialog({ onClose, onRestored, onError }: { onClose:
 
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal">
+      <div className="modal" role="dialog" aria-modal="true" aria-label="Trash">
         <div className="modal-head"><strong>Trash</strong><button className="icon-btn" onClick={onClose}><Icon name="x" /></button></div>
         <div className="dirs trash-list">
           {items === null && <div className="muted pad">Loading…</div>}

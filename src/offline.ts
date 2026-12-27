@@ -99,13 +99,16 @@ type Replay = {
   create: (root: string, parent: string, name: string, content: string) => Promise<{ path: string }>;
   read: (root: string, path: string) => Promise<{ content: string; mtime: number }>;
 };
-let replay: Replay | null = null;
+let replay: Replay | null = null, listening = false;
 export function startSync(r: Replay) {
   replay = r;
-  if (state.offline) probeTimer = setTimeout(probe, 2000);
-  window.addEventListener("offline", () => markOffline(true));
-  window.addEventListener("online", () => void probe());
-  window.addEventListener("focus", () => void probe());
+  if (state.offline) { clearTimeout(probeTimer); probeTimer = setTimeout(probe, 2000); }
+  if (!listening) {
+    listening = true;
+    window.addEventListener("offline", () => markOffline(true));
+    window.addEventListener("online", () => void probe());
+    window.addEventListener("focus", () => void probe());
+  }
   void refreshCount().then(() => { if (state.pending) void flushQueue(); });
 }
 
@@ -175,11 +178,12 @@ export async function warmNotes(
   items: { root: string; path: string; mtime?: number }[],
   read: (root: string, path: string) => Promise<{ content: string }>,
   imagesOf: (root: string, path: string, content: string) => string[],
+  rootIds?: string[],
 ) {
   if (warming || state.offline) return;
   warming = true;
   try {
-    const live = new Set(items.map((n) => `file:${n.root}:${n.path}`)), roots = new Set(items.map((n) => n.root));
+    const live = new Set(items.map((n) => `file:${n.root}:${n.path}`)), roots = new Set(rootIds ?? items.map((n) => n.root));
     for (const k of await cacheKeys()) if (k.startsWith("file:") && roots.has(k.split(":")[1]) && !live.has(k)) await cacheDel(k);
 
     const images = !!navigator.serviceWorker?.controller && !(navigator as any).connection?.saveData;

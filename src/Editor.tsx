@@ -1,4 +1,4 @@
-import { useOffline } from "./offline";
+import { getState, useOffline } from "./offline";
 import { lazy, ReactNode, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { EditorContent, ReactNodeViewRenderer, useEditor, useEditorState } from "@tiptap/react";
 import ImageView from "./ImageView";
@@ -8,6 +8,9 @@ import CodeBlockLowlight from "@tiptap/extension-code-block-lowlight";
 import { common, createLowlight } from "lowlight";
 import { BubbleMenu } from "@tiptap/react/menus";
 import { SlashCommand, SlashItem } from "./slash";
+import { refreshWikiLinks, WikiLink } from "./WikiLink";
+import { findNote } from "./wiki";
+import Backlinks from "./Backlinks";
 import { Markdown } from "@tiptap/markdown";
 import Image from "@tiptap/extension-image";
 import { TableKit } from "@tiptap/extension-table";
@@ -19,15 +22,15 @@ import { Icon } from "./Icon";
 import { FocusButton, readSpot, saveSpot, useFocusMode, useWriting, WritingMenu } from "./writing";
 
 const lowlight = createLowlight(common);
-const DrawingModal = lazy(() => import("./DrawingModal"));
+const loadDrawing = () => import("./DrawingModal");
+const DrawingModal = lazy(loadDrawing);
 
-const ctx = { root: "", dir: "" };
 const isRemote = (s: string) => /^(https?:|data:|blob:|\/\/)/i.test(s);
 const isSiteRoot = (s: string) => s.startsWith("/") && !s.startsWith("//");
-const resolveSrc = (src: string) => {
+const resolveAsset = (src: string, root: string, dir: string) => {
   if (!src || isRemote(src)) return src;
-  if (isSiteRoot(src)) return assetUrl(ctx.root, src);
-  return assetUrl(ctx.root, joinPath(ctx.dir, safeDecode(src)));
+  if (isSiteRoot(src)) return assetUrl(root, src);
+  return assetUrl(root, joinPath(dir, safeDecode(src)));
 };
 export const imageUrls = (root: string, notePath: string, content: string) =>
   [...content.matchAll(/!\[[^\]]*\]\(([^)\s]+)/g)].map((m) => m[1]).filter((u) => !isRemote(u)).map((u) => hrefUrl(u, root, notePath));
@@ -62,7 +65,8 @@ const NoteImage = Image.extend({
     }) }];
   },
   renderHTML({ HTMLAttributes }) {
-    return ["img", mergeAttributes(HTMLAttributes, { src: resolveSrc(HTMLAttributes.src), "data-src": HTMLAttributes.src })];
+    const resolve = (this.options as any).resolve as (s: string) => string;
+    return ["img", mergeAttributes(HTMLAttributes, { src: resolve(HTMLAttributes.src), "data-src": HTMLAttributes.src })];
   },
   parseMarkdown(token: any, helpers: any) {
     const m = String(token.text ?? "").match(/^(.*?)\|(\d{2,4})$/);
@@ -85,12 +89,22 @@ function splitFrontmatter(src: string): { fm: string | null; body: string } {
 const flushers = new Set<() => Promise<void>>();
 export const flushNotes = () => Promise.all([...flushers].map((f) => f())).then(() => {});
 
-type Props = { root: string; path: string; initial: string; initialMtime: number; r2: boolean; head?: ReactNode };
+type ToolbarBtnProps = { icon?: string; label: string; active?: boolean; onClick: () => void; text?: string; disabled?: boolean; cls?: string };
+function B({ icon, label, active, onClick, text, disabled, cls = "" }: ToolbarBtnProps) {
+  return (
+    <button className={"tb" + (active ? " on" : "") + cls} title={label} aria-label={label} aria-pressed={active} disabled={disabled} onMouseDown={(e) => e.preventDefault()} onClick={onClick}>
+      {icon ? <Icon name={icon} /> : text}
+    </button>
+  );
+}
+
+export type NoteLinks = { paths: string[]; open: (path: string, heading?: string) => void; create: (ref: string) => void };
+type Props = { root: string; path: string; initial: string; initialMtime: number; r2: boolean; head?: ReactNode; links: NoteLinks; heading?: string };
 type Conflict = { content: string; mtime: number } | null;
 type Heading = { level: number; text: string; pos: number };
 type DrawState = { svg: string | null; pos: number | null; oldSrc: string | null } | null;
 
-export default function NoteEditor({ root, path, initial, initialMtime, r2, head }: Props) {
+export default function NoteEditor({ root, path, initial, initialMtime, r2, head, links, heading }: Props) {
   const [writing, setWriting] = useWriting();
   const writingRef = useRef(writing); writingRef.current = writing;
   const [focused, setFocused] = useFocusMode();
@@ -101,7 +115,7 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
   const [uploads, setUploads] = useState(0);
   const fileInput = useRef<HTMLInputElement>(null);
   const edRef = useRef<any>(null);
-  const acts = useRef({ pickFile: () => {}, newDrawing: () => {}, openDrawing: (_s: string, _p: number) => {} });
+  const acts = useRef({ pickFile: () => {}, newDrawing: () => {}, openDrawing: (_s: string, _p: number) => {}, openRef: (_ref: string) => {} });
   const [stats, setStats] = useState({ words: 0, chars: 0 });
   const scroller = useRef<HTMLDivElement>(null);
   const [outlineOpen, setOutlineOpen] = useState(() => localStorage.getItem("outline") === "1");
@@ -122,9 +136,10 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
     if (url === null) return;
     url === "" ? ed.chain().focus().extendMarkRange("link").unsetLink().run() : ed.chain().focus().extendMarkRange("link").setLink({ href: url }).run();
   };
+  const linksRef = useRef(links); linksRef.current = links;
   const live = useRef({ root, path });
   live.current = { root, path };
-  ctx.root = root; ctx.dir = dirname(path);
+  const resolveSrc = (src: string) => resolveAsset(src, live.current.root, dirname(live.current.path));
 
   const split = useRef(splitFrontmatter(initial)).current;
   const [fm, setFm] = useState<string | null>(split.fm);
@@ -136,6 +151,7 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
   const lastDisk = useRef(initial);
   const dirty = useRef(false);
   const saving = useRef(false);
+  const savingPromise = useRef<Promise<void> | null>(null);
   const [conflict, setConflict] = useState<Conflict>(null);
   const conflictRef = useRef<Conflict>(null);
   const held = useRef<string | null>(null);
@@ -168,20 +184,27 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
 
   async function flush() {
     window.clearTimeout(timer.current);
+    if (savingPromise.current) await savingPromise.current;
     if (pending.current === null || conflictRef.current) return;
-    const content = pending.current;
-    pending.current = null;
-    saving.current = true;
-    setStatus("saving");
-    try {
-      const r = await api.write(live.current.root, live.current.path, content, mtimeRef.current);
-      if (!r.queued) mtimeRef.current = r.mtime;
-      lastDisk.current = content;
-      setStatus((st) => (pending.current === null ? "saved" : st)); setErrMsg(""); window.dispatchEvent(new Event("reptar:saved"));
-    } catch (e: any) {
-      if (e.status === 409 && e.data?.conflict) { held.current = content; setConflictBoth({ content: e.data.content, mtime: e.data.mtime }); setStatus("error"); setErrMsg("Changed on disk"); }
-      else { pending.current ??= content; setStatus("error"); setErrMsg(e.message); }
-    } finally { saving.current = false; }
+    const run = (async () => {
+      while (pending.current !== null && !conflictRef.current) {
+        const content = pending.current;
+        pending.current = null;
+        saving.current = true;
+        setStatus("saving");
+        try {
+          const r = await api.write(live.current.root, live.current.path, content, mtimeRef.current);
+          if (!r.queued) mtimeRef.current = r.mtime;
+          lastDisk.current = content;
+          setStatus((st) => (pending.current === null ? "saved" : st)); setErrMsg(""); window.dispatchEvent(new Event("reptar:saved"));
+        } catch (e: any) {
+          if (e.status === 409 && e.data?.conflict) { held.current = content; setConflictBoth({ content: e.data.content, mtime: e.data.mtime }); setStatus("error"); setErrMsg("Changed on disk"); break; }
+          else { pending.current ??= content; setStatus("error"); setErrMsg(e.message); break; }
+        } finally { saving.current = false; }
+      }
+    })();
+    savingPromise.current = run;
+    try { await run; } finally { if (savingPromise.current === run) savingPromise.current = null; }
   }
 
   function applyDisk(content: string, mtime: number) {
@@ -207,7 +230,8 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
       else if (how === "mine") {
         const text = held.current ?? buildFull();
         const r = await api.write(live.current.root, live.current.path, text, undefined, true);
-        mtimeRef.current = r.mtime; lastDisk.current = text; held.current = null; setConflictBoth(null); setStatus("saved");
+        if (!r.queued) mtimeRef.current = r.mtime;
+        lastDisk.current = text; held.current = null; setConflictBoth(null); setStatus("saved");
         flash("Kept your version");
       } else {
         const dir = dirname(live.current.path), base = live.current.path.split("/").pop()!.replace(/\.md$/i, "");
@@ -248,7 +272,7 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
         }
         if (res.error) flash("Couldn't reach R2, so the image was saved locally. Use Upload assets to try again.");
       }
-    } catch (e: any) { alert("Upload failed: " + e.message); }
+    } catch (e: any) { window.dispatchEvent(new CustomEvent("reptar:toast", { detail: { msg: "Upload failed: " + (e.message || String(e)), ok: false } })); }
     finally { ed.off("transaction", track); setUploads((n) => n - 1); }
   }
 
@@ -267,6 +291,7 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
       StarterKit.configure({ underline: false, codeBlock: false, link: { openOnClick: false, autolink: true } }),
       CodeBlockLowlight.configure({ lowlight, enableTabIndentation: true, tabSize: 2 }),
       SlashCommand.configure({ items: () => slashItems(acts.current) }),
+      WikiLink.configure({ host: { paths: () => linksRef.current.paths, from: () => live.current.path, open: (ref) => acts.current.openRef(ref) } }),
       Markdown, NoteImage.configure({ resolve: (src: string) => resolveSrc(src), editDrawing: (src: string, pos: number) => acts.current.openDrawing(src, pos) } as any), TableKit, TaskList, TaskItem.configure({ nested: true }),
       Placeholder.configure({ placeholder: "Start writing, or type / for blocks" }),
     ],
@@ -335,9 +360,22 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
     sc.addEventListener("scroll", onScroll, { passive: true });
     return () => { sc.removeEventListener("scroll", onScroll); if (t !== undefined) { window.clearTimeout(t); save(); } };
   }, [editor, mode]);
+  const startDrawing = (d: DrawState) => loadDrawing().then(() => setDraw(d),
+    () => { window.dispatchEvent(new CustomEvent("reptar:toast", { detail: { msg: "Couldn't load the drawing tools. Check your connection and try again.", ok: false } })); });
   acts.current = {
-    pickFile: () => fileInput.current?.click(), newDrawing: () => setDraw({ svg: null, pos: null, oldSrc: null }),
-    openDrawing: (src, pos) => { fetch(hrefUrl(src, live.current.root, live.current.path)).then((r) => r.text()).then((svg) => setDraw({ svg, pos, oldSrc: src })); },
+    pickFile: () => fileInput.current?.click(), newDrawing: () => startDrawing({ svg: null, pos: null, oldSrc: null }),
+    openDrawing: (src, pos) => {
+      fetch(hrefUrl(src, live.current.root, live.current.path))
+        .then((r) => { if (!r.ok) throw new Error("Couldn't open drawing"); return r.text(); })
+        .then((svg) => startDrawing({ svg, pos, oldSrc: src }))
+        .catch((e) => window.dispatchEvent(new CustomEvent("reptar:toast", { detail: { msg: e.message || "Couldn't open drawing", ok: false } })));
+    },
+    openRef: (ref) => {
+      const to = findNote(ref, linksRef.current.paths, live.current.path);
+      if (!to.path) linksRef.current.create(ref);
+      else if (to.path !== live.current.path) linksRef.current.open(to.path, to.heading);
+      else if (to.heading) jump(to.heading, "smooth");
+    },
   };
   useEffect(() => {
     const sc = scroller.current;
@@ -353,11 +391,19 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
     return () => sc.removeEventListener("scroll", onScroll);
   }, [headings, outlineOpen, editor]);
   const goToHeading = (h: Heading) => (editor?.view.nodeDOM(h.pos) as HTMLElement | null)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  function jump(name: string, behavior: ScrollBehavior) {
+    const want = name.trim().toLowerCase();
+    let at = -1;
+    editor?.state.doc.descendants((n, pos) => { if (at < 0 && n.type.name === "heading" && n.textContent.trim().toLowerCase() === want) at = pos; return at < 0; });
+    if (at >= 0) (editor!.view.nodeDOM(at) as HTMLElement | null)?.scrollIntoView({ behavior, block: "start" });
+  }
+  useEffect(() => { refreshWikiLinks(); }, [links.paths, path]);
+  useEffect(() => { if (heading) { const t = window.setTimeout(() => jump(heading, "auto"), 50); return () => window.clearTimeout(t); } }, [editor]);
   const toggleOutline = () => setOutlineOpen((o) => { localStorage.setItem("outline", o ? "0" : "1"); return !o; });
 
   useEffect(() => {
     const check = async () => {
-      if (document.hidden || conflictRef.current || saving.current) return;
+      if (document.hidden || conflictRef.current || saving.current || getState().offline || getState().syncing) return;
       try {
         const { mtime } = await api.stat(live.current.root, live.current.path);
         if (Math.abs(mtime - mtimeRef.current) <= 1 || saving.current) return;
@@ -391,13 +437,14 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
 
   async function saveDrawing(svg: string) {
     if (!editor || !draw) return;
-    const dir = dirname(path);
+    const { root: r, path: p } = live.current;
+    const dir = dirname(p);
     const rel = `.assets/drawing-${Math.random().toString(36).slice(2, 8)}.excalidraw.svg`;
-    await api.writeAsset(root, joinPath(dir, rel), svg);
+    await api.writeAsset(r, joinPath(dir, rel), svg);
     if (draw.pos !== null && draw.oldSrc) {
       const node = editor.state.doc.nodeAt(draw.pos);
       if (node) editor.view.dispatch(editor.state.tr.setNodeMarkup(draw.pos, undefined, { ...node.attrs, src: rel }));
-      api.remove(root, joinPath(dir, safeDecode(draw.oldSrc))).catch(() => {});
+      api.remove(r, joinPath(dir, safeDecode(draw.oldSrc))).catch(() => {});
     } else {
       editor.chain().focus().insertContent({ type: "image", attrs: { src: rel, alt: "drawing" } }).run();
     }
@@ -414,17 +461,12 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
       const text = srcRef.current, sp = splitFrontmatter(text);
       fmRef.current = sp.fm; setFm(sp.fm);
       ed.commands.setContent(sp.body, { contentType: "markdown", emitUpdate: false });
-      dirty.current = false; lastDisk.current = text; computeStats(ed.getText()); collectHeadings(ed);
+      dirty.current = false; computeStats(ed.getText()); collectHeadings(ed);
       switchMode("visual");
     }
   }
 
   if (!editor) return null;
-  const B = ({ icon, label, active, onClick, text, disabled, cls = "" }: { icon?: string; label: string; active?: boolean; onClick: () => void; text?: string; disabled?: boolean; cls?: string }) => (
-    <button className={"tb" + (active ? " on" : "") + cls} title={label} aria-label={label} aria-pressed={active} disabled={disabled} onMouseDown={(e) => e.preventDefault()} onClick={onClick}>
-      {icon ? <Icon name={icon} /> : text}
-    </button>
-  );
   const c = () => editor.chain().focus();
 
   return (
@@ -455,7 +497,7 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
         {editor.isActive("link") && <B icon="open" label="Open this link (⌘-click)" onClick={() => window.open(hrefUrl(editor.getAttributes("link").href || "", root, path), "_blank", "noopener")} />}
         <B icon="table" label="Insert table" onClick={() => c().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()} />
         <B icon="upload" label={r2 ? "Add image or file (images go to R2)" : "Add image or file"} onClick={() => fileInput.current?.click()} />
-        <B icon="draw" label="New drawing (Excalidraw)" onClick={() => setDraw({ svg: null, pos: null, oldSrc: null })} />
+        <B icon="draw" label="New drawing (Excalidraw)" onClick={() => startDrawing({ svg: null, pos: null, oldSrc: null })} />
         <B icon="list" label="Outline" active={outlineOpen} onClick={toggleOutline} />
         </>}
         {mode === "visual" && <span className="sep" />}
@@ -520,7 +562,7 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
           }} />
       ) : (
       <div className="editor-scroll" ref={scroller} onMouseDown={(e) => {
-        if (e.target === e.currentTarget || (e.target as HTMLElement).parentElement === e.currentTarget && !(e.target as HTMLElement).closest(".ProseMirror,.props,.note-head")) { e.preventDefault(); editor.commands.focus("end"); }
+        if (e.target === e.currentTarget || (e.target as HTMLElement).parentElement === e.currentTarget && !(e.target as HTMLElement).closest(".ProseMirror,.props,.note-head,.backlinks")) { e.preventDefault(); editor.commands.focus("end"); }
       }}>
         {head}
         {fm !== null && (
@@ -531,6 +573,7 @@ export default function NoteEditor({ root, path, initial, initialMtime, r2, head
           </details>
         )}
         <EditorContent className="page" editor={editor} />
+        <Backlinks root={root} path={path} paths={links.paths} open={links.open} />
       </div>
       )}
       {outlineOpen && mode === "visual" && (
@@ -572,6 +615,7 @@ function slashItems(a: { pickFile: () => void; newDrawing: () => void }): SlashI
     block("Code block", "Highlighted code", "pre snippet", (c) => c.toggleCodeBlock()),
     block("Table", "3 × 3 table", "grid", (c) => c.insertTable({ rows: 3, cols: 3, withHeaderRow: true })),
     block("Divider", "Horizontal rule", "hr line separator", (c) => c.setHorizontalRule()),
+    { title: "Link to note", hint: "Or type [[ anywhere", keywords: "wiki internal backlink page", run: (ed, range) => { ed.chain().focus().deleteRange(range).insertContent("[[").run(); } },
     { title: "Image / file", hint: "Upload from your computer", keywords: "picture photo attach upload", run: (ed, range) => { ed.chain().focus().deleteRange(range).run(); a.pickFile(); } },
     { title: "Drawing", hint: "Sketch with Excalidraw", keywords: "draw diagram excalidraw whiteboard", run: (ed, range) => { ed.chain().focus().deleteRange(range).run(); a.newDrawing(); } },
   ];

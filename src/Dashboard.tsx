@@ -25,13 +25,20 @@ export default function Dashboard({ roots, onOpen, onOpenFolder, onNewNote, onAd
   const [hits, setHits] = useState<NoteInfo[] | null>(null);
   const [target, setTarget] = useState(roots[0]?.id || "");
 
-  useEffect(() => { api.overview().then(setOv).catch(() => {}); }, [roots.length]);
-  useEffect(() => { const h = () => api.overview().then(setOv).catch(() => {}); window.addEventListener("reptar:online", h); return () => window.removeEventListener("reptar:online", h); }, []);
-  useEffect(() => { if (!target && roots[0]) setTarget(roots[0].id); }, [roots]);
+  useEffect(() => {
+    let live = true;
+    const refresh = () => { api.overview().then((v) => { if (live) setOv(v); }).catch(() => {}); };
+    refresh();
+    window.addEventListener("reptar:online", refresh);
+    window.addEventListener("reptar:refresh-tree", refresh);
+    return () => { live = false; window.removeEventListener("reptar:online", refresh); window.removeEventListener("reptar:refresh-tree", refresh); };
+  }, [roots]);
+  useEffect(() => { if (!roots.some((r) => r.id === target)) setTarget(roots[0]?.id || ""); }, [roots, target]);
   useEffect(() => {
     if (!q.trim()) return setHits(null);
-    const t = setTimeout(() => api.search(q).then(setHits).catch(() => setHits([])), 200);
-    return () => clearTimeout(t);
+    let live = true;
+    const t = setTimeout(() => { api.search(q).then((r) => { if (live) setHits(r); }).catch(() => { if (live) setHits([]); }); }, 200);
+    return () => { live = false; clearTimeout(t); };
   }, [q]);
 
   if (!roots.length) return (
@@ -50,7 +57,12 @@ export default function Dashboard({ roots, onOpen, onOpenFolder, onNewNote, onAd
         <button className="btn primary new-note" onClick={() => target && onNewNote(target)}><Icon name="filePlus" size={15} /> <span>New note</span></button>
       </div>
 
-      <div className="searchbox"><Icon name="search" /><input autoFocus={!window.matchMedia("(pointer: coarse)").matches} placeholder="Search notes, text and tags…" value={q} onChange={(e) => setQ(e.target.value)} /></div>
+      <div className="searchbox">
+        <Icon name="search" />
+        <input autoFocus={!window.matchMedia("(pointer: coarse)").matches} placeholder="Search notes, text and tags…" value={q}
+          onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape" && q) setQ(""); }} />
+        {q && <button className="icon-btn" title="Clear search" aria-label="Clear search" onClick={() => setQ("")}><Icon name="x" size={15} /></button>}
+      </div>
 
       {hits ? (
         <section>

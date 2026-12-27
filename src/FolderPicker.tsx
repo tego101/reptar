@@ -15,6 +15,11 @@ export default function FolderPicker({ config, onDone, onAdded }: Props) {
   const go = (p?: string, h = hidden) =>
     api.fs(p, h).then((r) => { setCur(r); setTyped(r.path); setErr(""); }).catch((e) => setErr(e.message));
   useEffect(() => { go(config.home); }, []);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onDone(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onDone]);
 
   async function add(body: Parameters<typeof api.addRoot>[0]) {
     try { const r = await api.addRoot(body); onAdded(r.id); onDone(); } catch (e: any) { setErr(e.message); }
@@ -27,7 +32,7 @@ export default function FolderPicker({ config, onDone, onAdded }: Props) {
   const sep = "/";
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onDone()}>
-      <div className="modal picker">
+      <div className="modal picker" role="dialog" aria-modal="true" aria-label="Add notes folder">
         <div className="modal-head">
           <strong>Add notes folder</strong>
           <button className="icon-btn" onClick={onDone}><Icon name="x" /></button>

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { NoteInfo, Root, TreeNode } from "./api";
+import { dirname, NoteInfo, Root, TreeNode } from "./api";
 import { SortMode, sortNodes } from "./sort";
 import { Icon } from "./Icon";
 
@@ -8,9 +8,10 @@ export type Actions = {
   select: (root: string, path: string) => void;
   newNote: (root: string, parent: string) => void;
   newFolder: (root: string, parent: string) => void;
-  rename: (root: string, path: string, name: string) => void;
+  rename: (root: string, path: string, name: string) => Promise<boolean>;
   remove: (root: string, path: string, type: "note" | "folder") => void;
   move: (root: string, path: string, newParent: string) => void;
+  place: (root: string, path: string, dir: string, beside: string, after: boolean) => void;
   renameRoot: (id: string, name: string) => void;
   removeRoot: (id: string) => void;
   addRoot: () => void;
@@ -22,10 +23,11 @@ type Props = {
   roots: Root[]; trees: Record<string, TreeNode[]>; selected: Sel; actions: Actions;
   expanded: Set<string>; toggle: (key: string) => void;
   renaming: string | null; setRenaming: (k: string | null) => void; filter: string;
-  sort: SortMode; pinned: NoteInfo[];
+  sort: SortMode; pinned: NoteInfo[]; pinnedKeys: Set<string>;
 };
 const key = (root: string, path: string) => `${root}:${path}`;
 let dragged: { root: string; path: string } | null = null;
+const isSelfOrChild = (from: string, target: string) => target === from || target.startsWith(from + "/");
 
 function matches(n: TreeNode, q: string): boolean {
   return n.name.toLowerCase().includes(q) || (n.children?.some((c) => matches(c, q)) ?? false);
@@ -33,12 +35,18 @@ function matches(n: TreeNode, q: string): boolean {
 
 function Rename({ initial, onDone }: { initial: string; onDone: (v: string | null) => void }) {
   const ref = useRef<HTMLInputElement>(null);
+  const done = useRef(false);
+  const finish = (v: string | null) => { if (done.current) return; done.current = true; onDone(v); };
   useEffect(() => { ref.current?.focus(); ref.current?.select(); }, []);
   return (
     <input ref={ref} className="rename" defaultValue={initial}
       onClick={(e) => e.stopPropagation()}
-      onBlur={(e) => onDone(e.target.value)}
-      onKeyDown={(e) => { if (e.key === "Enter") onDone((e.target as HTMLInputElement).value); if (e.key === "Escape") onDone(null); }} />
+      onBlur={(e) => finish(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing) return;
+        if (e.key === "Enter") { e.preventDefault(); finish((e.target as HTMLInputElement).value); }
+        if (e.key === "Escape") { e.preventDefault(); finish(null); }
+      }} />
   );
 }
 
@@ -48,10 +56,32 @@ export default function Sidebar(p: Props) {
 
   const dropOn = (root: string, parent: string) => (e: React.DragEvent) => {
     e.preventDefault(); e.stopPropagation(); setOver(null);
-    if (dragged && dragged.root === root) p.actions.move(root, dragged.path, parent);
+    if (dragged && dragged.root === root && !isSelfOrChild(dragged.path, parent)) p.actions.move(root, dragged.path, parent);
     dragged = null;
   };
-  const dragOver = (k: string) => (e: React.DragEvent) => { if (dragged) { e.preventDefault(); e.stopPropagation(); setOver(k); } };
+  const dragOverRoot = (root: string, k: string) => (e: React.DragEvent) => {
+    if (dragged && dragged.root === root) { e.preventDefault(); e.stopPropagation(); setOver(k); }
+  };
+
+  const manual = p.sort === "manual" && !q;
+  const zoneOf = (e: React.DragEvent, n: TreeNode): "" | "before" | "after" | null => {
+    if (!manual) return n.type === "folder" ? "" : null;
+    const box = e.currentTarget.getBoundingClientRect(), y = (e.clientY - box.top) / box.height;
+    return n.type === "folder" && y > 0.25 && y < 0.75 ? "" : y < 0.5 ? "before" : "after";
+  };
+  const overRow = (root: string, n: TreeNode) => (e: React.DragEvent) => {
+    const zone = zoneOf(e, n);
+    if (!dragged || dragged.root !== root || zone === null || isSelfOrChild(dragged.path, n.path)) return;
+    e.preventDefault(); e.stopPropagation(); setOver(key(root, n.path) + (zone && `|${zone}`));
+  };
+  const dropRow = (root: string, n: TreeNode) => (e: React.DragEvent) => {
+    const zone = zoneOf(e, n);
+    if (zone === null) return;
+    if (!zone) return dropOn(root, n.path)(e);
+    e.preventDefault(); e.stopPropagation(); setOver(null);
+    if (dragged && dragged.root === root && !isSelfOrChild(dragged.path, n.path)) p.actions.place(root, dragged.path, dirname(n.path), n.path, zone === "after");
+    dragged = null;
+  };
 
   function renderNode(root: string, n: TreeNode, depth: number): React.ReactNode {
     if (q && !matches(n, q)) return null;
@@ -63,19 +93,18 @@ export default function Sidebar(p: Props) {
       p.setRenaming(null);
       if (v && v.trim() && v.trim() !== n.name) p.actions.rename(root, n.path, v.trim());
     };
-    const parentOfChildren = n.path;
-    const pinnedHere = n.type === "note" && p.pinned.some((x) => x.root === root && x.path === n.path);
+    const pinnedHere = n.type === "note" && p.pinnedKeys.has(k);
     return (
       <div key={n.path}>
         <div
-          className={"row-item" + (sel ? " sel" : "") + (over === k ? " over" : "")}
+          className={"row-item" + (sel ? " sel" : "") + (over === k ? " over" : over === `${k}|before` ? " drop-before" : over === `${k}|after` ? " drop-after" : "")}
           style={{ paddingLeft: 8 + depth * 14 }}
           draggable={!renaming}
           onDragStart={(e) => { dragged = { root, path: n.path }; e.dataTransfer.effectAllowed = "move"; }}
           onDragEnd={() => { dragged = null; setOver(null); }}
-          onDragOver={n.type === "folder" ? dragOver(k) : undefined}
-          onDragLeave={() => setOver((o) => (o === k ? null : o))}
-          onDrop={n.type === "folder" ? dropOn(root, parentOfChildren) : undefined}
+          onDragOver={overRow(root, n)}
+          onDragLeave={() => setOver((o) => (o === k || o?.startsWith(k + "|") ? null : o))}
+          onDrop={dropRow(root, n)}
           onClick={() => (n.type === "folder" ? p.actions.openFolder(root, n.path) : p.actions.select(root, n.path))}
           onDoubleClick={() => p.setRenaming(k)}
         >
@@ -127,7 +156,7 @@ export default function Sidebar(p: Props) {
         return (
           <div key={r.id} className="root-block">
             <div className={"row-item root" + (over === k ? " over" : "")} onClick={() => p.actions.openFolder(r.id, "")}
-              onDragOver={dragOver(k)} onDragLeave={() => setOver((o) => (o === k ? null : o))} onDrop={dropOn(r.id, "")}
+              onDragOver={dragOverRoot(r.id, k)} onDragLeave={() => setOver((o) => (o === k ? null : o))} onDrop={dropOn(r.id, "")}
               onDoubleClick={() => p.setRenaming(k)} title={r.path}>
               <span className={"chev" + (isOpen ? " open" : "")} onClick={(e) => { e.stopPropagation(); p.toggle(k); }}><Icon name="chevron" size={14} /></span>
               <span className="ico"><Icon name="folder" size={15} /></span>

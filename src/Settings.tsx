@@ -19,6 +19,12 @@ export default function Settings({ onClose, onSaved }: { onClose: () => void; on
     }).catch((e) => setMsg({ ok: false, text: e.message }));
   }, []);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
   const set = (k: keyof R2Form) => (e: React.ChangeEvent<HTMLInputElement>) => { setF({ ...f, [k]: e.target.value }); setMsg(null); };
   const field = (k: keyof R2Form, label: string, ph = "", help?: string, type = "text") => (
     <label className="field">
@@ -45,7 +51,7 @@ export default function Settings({ onClose, onSaved }: { onClose: () => void; on
 
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal settings">
+      <div className="modal settings" role="dialog" aria-modal="true" aria-label="Cloudflare R2 settings">
         <div className="modal-head"><strong>Cloudflare R2</strong><button className="icon-btn" onClick={onClose}><Icon name="x" /></button></div>
         <div className="pad col settings-body">
           <p className="muted small" style={{ margin: 0 }}>

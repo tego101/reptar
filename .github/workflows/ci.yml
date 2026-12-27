@@ -22,3 +22,69 @@ jobs:
       - run: npx tsc --noEmit
       - run: npm run build
       - run: npm test
+  service-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci && npm run build
+      - run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          for i in $(seq 1 20); do systemctl --user show-environment >/dev/null 2>&1 && break; sleep 0.5; done
+          scripts/reptar install || { journalctl --user -u reptar -n 50; exit 1; }
+          scripts/reptar status | grep '^running'
+          kill -9 "$(systemctl --user show -p MainPID --value reptar.service)"
+          sleep 12
+          scripts/reptar status | grep '^running'
+          scripts/reptar restart
+          scripts/reptar stop
+          scripts/reptar status | grep '^stopped (installed'
+          scripts/reptar start
+          scripts/reptar uninstall
+          scripts/reptar status | grep 'not installed'
+          ! curl -fs http://127.0.0.1:7777/api/config
+  service-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - shell: pwsh
+        run: |
+          function Reptar([string]$Command, [string]$Expect) {
+            $out = cmd /c "scripts\reptar.cmd $Command 2>&1" | Out-String
+            Write-Host "> $Command`n$out"
+            if ($LASTEXITCODE -or $out -notmatch $Expect) {
+              Get-Content "$env:LOCALAPPDATA\Reptar\reptar.log" -ErrorAction SilentlyContinue
+              throw "reptar $Command failed"
+            }
+          }
+          Reptar install "is running"
+          Reptar status "^running"
+          $api = "http://127.0.0.1:7777/api"
+          $notes = New-Item -ItemType Directory "$env:RUNNER_TEMP\notes"
+          function Send($Method, $Path, $Body) { Invoke-RestMethod "$api/$Path" -Method $Method -ContentType application/json -Body ($Body | ConvertTo-Json) }
+          $root = (Send Post roots @{ path = $notes.FullName }).id
+          Send Post node @{ root = $root; parent = ""; type = "folder"; name = "Sub" }
+          Send Post node @{ root = $root; parent = "Sub"; type = "note"; name = "One"; content = "hello" }
+          Send Post node @{ root = $root; parent = ""; type = "note"; name = "Two"; content = "see [[One]]" }
+          Send Put file @{ root = $root; path = "Sub/One.md"; content = "hello again" }
+          Send Patch node @{ root = $root; path = "Sub/One.md"; name = "Uno" }
+          $two = Get-Content "$notes\Two.md" -Raw
+          if ($two -notmatch "\[\[Uno\]\]") { throw "link not updated: $two" }
+          $back = @(Invoke-RestMethod "$api/backlinks?root=$root&path=Sub/Uno.md")
+          if ($back[0].path -ne "Two.md") { throw "backlink missing" }
+          Reptar restart "Restarted"
+          Reptar stop "Stopped"
+          Reptar status "^stopped \(installed"
+          Reptar start "Running"
+          Reptar uninstall "no longer starts"
+          Reptar status "not installed"

@@ -1,7 +1,8 @@
+import { Backlink, mentionOf, noteName } from "./wiki";
 import { cacheDel, cacheGet, cacheKeys, cachePut, discard, enqueue, flushQueue, getState, markOffline, Queued, queueAll, queueGet, relocate, startSync, syncAndLocate } from "./offline";
 
 export type Root = { id: string; name: string; path: string; exists: boolean };
-export type TreeNode = { name: string; path: string; type: "folder" | "note"; mtime?: number; children?: TreeNode[] };
+export type TreeNode = { name: string; path: string; type: "folder" | "note"; mtime?: number; pos?: number; children?: TreeNode[] };
 export type NoteInfo = { root: string; rootName: string; path: string; name: string; mtime: number; snippet: string; tags: string[] };
 export type TrashItem = { id: string; root: string; rootName: string; path: string; name: string; type: "note" | "folder" | "file"; deletedAt: number };
 export type Overview = {
@@ -66,9 +67,45 @@ async function locate(root: string, path: string) {
   return { path: now, local: q?.create ? q : null };
 }
 const localTrash = new Map<string, Queued>();
+const FM = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
+function parseLocal(content: string) {
+  const m = content.match(FM);
+  const body = m ? content.slice(m[0].length) : content;
+  let tags: string[] = [];
+  if (m) {
+    const inline = m[1].match(/^tags:\s*\[(.*)\]\s*$/m);
+    if (inline) tags = inline[1].split(",").map((t) => t.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+    else {
+      const block = m[1].match(/^tags:\s*\r?\n((?:\s*-\s*.+\r?\n?)+)/m);
+      if (block) tags = [...block[1].matchAll(/^\s*-\s*(.+)/gm)].map((x) => x[1].trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+      else {
+        const single = m[1].match(/^tags:\s*([^\[\r\n#]+?)\s*$/m);
+        if (single) { const v = single[1].trim().replace(/^["']|["']$/g, ""); if (v) tags = [v]; }
+      }
+    }
+  }
+  const plain = body
+    .replace(/^\s*#\s+.*(?:\r?\n|$)/, "")
+    .replace(/```[\s\S]*?```/g, " ").replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(/\[\[(?:[^[\]|\n]*\|)?([^[\]|\n]*)\]\]/g, "$1").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/^\s*\|?[\s:|-]+\|?\s*$/gm, " ")
+    .replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)/gm, "")
+    .replace(/\|/g, " ").replace(/[*_`~]/g, "").replace(/\s+/g, " ").trim();
+  return { plain, tags };
+}
 async function info(root: string, path: string, content: string, mtime: number, names: Record<string, string>): Promise<NoteInfo> {
-  const plain = content.replace(/^---[\s\S]*?\n---\s*/, "").replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(/\]\([^)]*\)/g, " ").replace(/^\s*[-#>*]+\s/gm, "").replace(/[*_`|[\]]/g, "").replace(/\s+/g, " ").trim();
-  return { root, rootName: names[root] ?? "", path, name: baseName(path), mtime, snippet: plain.slice(0, 200), tags: [] };
+  const { plain, tags } = parseLocal(content);
+  const snippet = plain.length <= 220 ? plain : plain.slice(0, 220).replace(/\s+\S*$/, "") + "…";
+  return { root, rootName: names[root] ?? "", path, name: baseName(path), mtime, snippet, tags };
+}
+async function storedNotes(only?: string) {
+  const notes = new Map<string, { root: string; path: string; content: string; mtime: number }>();
+  for (const k of await cacheKeys()) {
+    if (!k.startsWith(only ? `file:${only}:` : "file:")) continue;
+    const [, root, ...rest] = k.split(":"), f = await cacheGet<{ content: string; mtime: number }>(k);
+    if (f) notes.set(k, { root, path: rest.join(":"), ...f });
+  }
+  for (const e of await queueAll()) if (!only || e.root === only) notes.set(`file:${e.root}:${e.path}`, { root: e.root, path: e.path, content: e.content, mtime: e.at });
+  return [...notes.values()];
 }
 const rootNames = async () => Object.fromEntries(((await cacheGet<Root[]>("roots")) ?? []).map((r) => [r.id, r.name])) as Record<string, string>;
 const json = (method: string, body: unknown): RequestInit => ({
@@ -93,16 +130,32 @@ export const api = {
   },
   search: async (q: string): Promise<NoteInfo[]> => {
     if (!getState().offline) try { return await req<NoteInfo[]>(`/api/search?${qs({ q })}`); } catch (e: any) { if (!e.offline) throw e; }
-    const names = await rootNames(), needle = q.trim().toLowerCase(), notes = new Map<string, { root: string; path: string; content: string; mtime: number }>();
-    for (const k of await cacheKeys()) {
-      if (!k.startsWith("file:")) continue;
-      const [, root, ...rest] = k.split(":"), f = await cacheGet<{ content: string; mtime: number }>(k);
-      if (f) notes.set(k, { root, path: rest.join(":"), ...f });
+    const names = await rootNames(), needle = q.trim().toLowerCase();
+    if (!needle) return [];
+    const hits: (NoteInfo & { score: number })[] = [];
+    for (const n of await storedNotes()) {
+      const name = baseName(n.path), { plain, tags } = parseLocal(n.content);
+      const inName = name.toLowerCase().includes(needle), idx = plain.toLowerCase().indexOf(needle);
+      const inTag = tags.some((t) => t.toLowerCase().includes(needle));
+      if (!inName && idx < 0 && !inTag) continue;
+      let snippet = plain.length <= 220 ? plain : plain.slice(0, 220).replace(/\s+\S*$/, "") + "…";
+      if (idx >= 0) {
+        const start = Math.max(0, idx - 60), end = idx + 120;
+        snippet = (start ? "…" : "") + plain.slice(start, end) + (plain.length > end ? "…" : "");
+      }
+      hits.push({ root: n.root, rootName: names[n.root] ?? "", path: n.path, name, mtime: n.mtime, snippet, tags, score: (inName ? 4 : 0) + (inTag ? 2 : 0) + (idx >= 0 ? 1 : 0) });
     }
-    for (const e of await queueAll()) notes.set(`file:${e.root}:${e.path}`, { root: e.root, path: e.path, content: e.content, mtime: e.at });
-    const hits = [...notes.values()].filter((n) => (n.path + "\n" + n.content).toLowerCase().includes(needle)).sort((a, b) => b.mtime - a.mtime);
-    return Promise.all(hits.slice(0, 50).map((n) => info(n.root, n.path, n.content, n.mtime, names)));
+    hits.sort((a, b) => b.score - a.score || b.mtime - a.mtime);
+    return hits.slice(0, 50).map(({ score, ...h }) => h);
   },
+  backlinks: async (root: string, path: string, paths: string[]): Promise<Backlink[]> => {
+    if (!getState().offline) try { return await req<Backlink[]>(`/api/backlinks?${qs({ root, path })}`); } catch (e: any) { if (!e.offline) throw e; }
+    return (await storedNotes(root)).filter((n) => n.path !== path).sort((a, b) => b.mtime - a.mtime).flatMap((n) => {
+      const snippet = mentionOf(n.content, n.path, path, paths);
+      return snippet === null ? [] : [{ path: n.path, name: noteName(n.path), snippet }];
+    });
+  },
+  setOrder: (root: string, dir: string, names: string[]) => req("/api/order", json("PUT", { root, dir, names })),
   pins: () => req<NoteInfo[]>("/api/pins"),
   setPin: (root: string, path: string, pinned: boolean) => req("/api/pins", json("POST", { root, path, pinned })),
   getR2: () => req<R2Settings>("/api/settings/r2"),

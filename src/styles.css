@@ -421,3 +421,18 @@ textarea.source { max-width: calc(var(--w-width) * var(--w-size) + 2 * var(--gut
 }
 @media (display-mode: standalone) and (pointer: coarse) { html, body, #root { height: var(--app-h, 100vh); } }
 @media (max-width: 800px) { .dash { padding-top: 3px; } .fv { padding-top: 5px; } }
+
+.wikilink { color: var(--accent); cursor: pointer; border-radius: 3px; text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent); text-underline-offset: 3px; }
+.wikilink:hover { background: var(--sel); } .wikilink.ProseMirror-selectednode { background: var(--sel); outline: none; }
+.wikilink.missing { color: var(--muted); text-decoration-style: dashed; text-decoration-color: currentColor; }
+.editor-scroll > .page:has(+ .backlinks) { padding-bottom: 32px; } .page:has(+ .backlinks) .prose { min-height: 0; }
+.editor-scroll > .backlinks { width: 100%; max-width: calc(var(--w-width) * var(--w-size) + 2 * var(--gut)); margin: 0 auto; padding: 0 var(--gut) 45vh; }
+.backlinks-title { border-top: 1px solid var(--border); padding: 16px 0 6px; font-size: 13px; color: var(--muted); }
+.backlink { display: flex; flex-direction: column; width: calc(100% + 20px); margin: 0 -10px; padding: 8px 10px; background: none; border: 0; border-radius: 8px; text-align: left; }
+.backlink:hover { background: var(--hover); } .backlink b { font-weight: 600; } .backlink span { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.row-item.drop-before { box-shadow: 0 -2px 0 var(--accent); } .row-item.drop-after { box-shadow: 0 2px 0 var(--accent); }
+.flip svg { transform: rotate(180deg); } .icon-btn:disabled { opacity: .3; cursor: default; }
+.col-acts.wide { width: 192px; }
+@media (max-width: 800px) { .col-acts.wide { width: auto; } }
+.crumb { background: none; border: 0; padding: 0; color: inherit; font: inherit; cursor: pointer; border-radius: 4px; }
+.crumb:hover { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }

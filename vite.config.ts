@@ -9,9 +9,10 @@ const swPrecache = () => ({
   closeBundle() {
     const dist = path.resolve("dist"), sw = path.join(dist, "sw.js");
     if (!fs.existsSync(sw)) return;
-    const urls = ["/", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/favicon.ico",
-      ...fs.readdirSync(path.join(dist, "assets")).filter((f) => !f.endsWith(".map")).map((f) => "/assets/" + f)];
-    const version = crypto.createHash("sha1").update(urls.join("|") + fs.readFileSync(path.join(dist, "index.html"))).digest("hex").slice(0, 10);
+    const html = fs.readFileSync(path.join(dist, "index.html"), "utf8");
+    const entryAssets = [...new Set([...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map((m) => m[1]))];
+    const urls = ["/", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/favicon.ico", ...entryAssets];
+    const version = crypto.createHash("sha1").update(urls.join("|") + html).digest("hex").slice(0, 10);
     fs.writeFileSync(sw, fs.readFileSync(sw, "utf8").replace("__VERSION__", version).replace("__PRECACHE__", JSON.stringify(urls)));
   },
 });

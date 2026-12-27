@@ -8,6 +8,11 @@ export default function UnsyncedDialog({ roots, onClose, onOpen, onChanged }: { 
   const [items, setItems] = useState<Queued[]>([]);
   const [busy, setBusy] = useState(false);
   useEffect(() => { queueAll().then(setItems); }, [off]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
 
   async function drop(q: Queued) {
     if (!confirm(`Discard the unsynced ${q.create ? "note" : "changes to"} "${q.path}"? This can't be undone.`)) return;
@@ -19,7 +24,7 @@ export default function UnsyncedDialog({ roots, onClose, onOpen, onChanged }: { 
   }
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal">
+      <div className="modal" role="dialog" aria-modal="true" aria-label="Unsynced changes">
         <div className="modal-head"><strong>{off.offline ? "You’re offline" : "Unsynced changes"}</strong><button className="icon-btn" onClick={onClose}><Icon name="x" /></button></div>
         <div className="pad small muted">
           {off.offline ? "You can read, search, write and create notes. Changes sync when your Reptar server is reachable." : items.length ? "These are on this device but not on your server yet." : "Everything is synced."}

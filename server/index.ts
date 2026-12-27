@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import mime from "mime-types";
+import { Backlink, findNote, linkable, mapWiki, mentionOf, noteName, refTo } from "../src/wiki";
 import { S3Client, PutObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 
 try { process.loadEnvFile(".env"); } catch {}
@@ -20,7 +21,8 @@ const ASSETS = ".assets";
 type Root = { id: string; name: string; path: string };
 type Pin = { root: string; path: string };
 type R2Cfg = { accountId: string; accessKeyId: string; secretAccessKey: string; bucket: string; publicUrl: string; prefix?: string; endpoint?: string };
-type Config = { roots: Root[]; pins?: Pin[]; r2?: R2Cfg };
+type Order = { root: string; dir: string; names: string[] };
+type Config = { roots: Root[]; pins?: Pin[]; order?: Order[]; r2?: R2Cfg };
 
 async function loadConfig(): Promise<Config> {
   let raw: string;
@@ -74,6 +76,7 @@ async function getR2() {
   if (!c) return null;
   const key = JSON.stringify(c);
   if (r2Cache?.key !== key) {
+    r2Cache?.val.client.destroy();
     r2Cache = { key, val: {
       bucket: c.bucket, pub: c.publicUrl.replace(/\/$/, ""), prefix: (c.prefix || "notes").replace(/^\/|\/$/g, ""),
       client: new S3Client({ region: "auto", forcePathStyle: true, endpoint: c.endpoint || `https://${c.accountId}.r2.cloudflarestorage.com`, credentials: { accessKeyId: c.accessKeyId, secretAccessKey: c.secretAccessKey } }),
@@ -124,23 +127,39 @@ async function uniquePath(dir: string, base: string, ext = "") {
   return p;
 }
 
-type TreeNode = { name: string; path: string; type: "folder" | "note"; mtime?: number; children?: TreeNode[] };
-async function readTree(abs: string, rel: string): Promise<TreeNode[]> {
-  const entries = await fs.readdir(abs, { withFileTypes: true });
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+type TreeNode = { name: string; path: string; type: "folder" | "note"; mtime?: number; pos?: number; children?: TreeNode[] };
+async function readTree(abs: string, rel: string, order: Map<string, string[]>): Promise<TreeNode[]> {
+  const entries = await fs.readdir(abs, { withFileTypes: true }).catch((e) => { if (rel) return []; throw e; });
   const out: TreeNode[] = [];
   for (const e of entries) {
     if (e.name.startsWith(".")) continue;
     const childRel = rel ? `${rel}/${e.name}` : e.name;
-    if (e.isDirectory()) out.push({ name: e.name, path: childRel, type: "folder", children: await readTree(path.join(abs, e.name), childRel) });
-    else if (e.isFile() && e.name.toLowerCase().endsWith(".md"))
-      out.push({ name: e.name.replace(/\.md$/i, ""), path: childRel, type: "note", mtime: (await fs.stat(path.join(abs, e.name))).mtimeMs });
+    if (e.isDirectory()) out.push({ name: e.name, path: childRel, type: "folder", children: await readTree(path.join(abs, e.name), childRel, order) });
+    else if (e.isFile() && e.name.toLowerCase().endsWith(".md")) {
+      const st = await fs.stat(path.join(abs, e.name)).catch(() => null);
+      if (st) out.push({ name: e.name.replace(/\.md$/i, ""), path: childRel, type: "note", mtime: st.mtimeMs });
+    }
   }
-  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+  const names = order.get(rel);
+  if (names) for (const n of out) { const at = names.indexOf(path.posix.basename(n.path)); if (at >= 0) n.pos = at; }
   return out.sort((a, b) => (a.type === b.type ? collator.compare(a.name, b.name) : a.type === "folder" ? -1 : 1));
 }
 
-async function remapPins(rootId: string, from: string, to: string | null) {
+function remapOrder(cfg: Config, rootId: string, from: string, to: string) {
+  if (!cfg.order) return;
+  const dir = (p: string) => (p.includes("/") ? path.posix.dirname(p) : ""), name = path.posix.basename;
+  for (const o of cfg.order) {
+    if (o.root !== rootId) continue;
+    if (o.dir === dir(to)) o.names = o.names.filter((n) => n !== name(to));
+    if (o.dir === dir(from)) o.names = dir(from) === dir(to) ? o.names.map((n) => (n === name(from) ? name(to) : n)) : o.names.filter((n) => n !== name(from));
+  }
+  cfg.order = cfg.order.filter((o) => o.root !== rootId || (o.dir !== to && !o.dir.startsWith(to + "/")));
+  for (const o of cfg.order) if (o.root === rootId && (o.dir === from || o.dir.startsWith(from + "/"))) o.dir = to + o.dir.slice(from.length);
+}
+async function remapPaths(rootId: string, from: string, to: string | null) {
   await updateConfig((cfg) => {
+    if (to !== null && to !== from) remapOrder(cfg, rootId, from, to);
     cfg.pins = cfg.pins?.flatMap((p) => {
       if (p.root !== rootId || (p.path !== from && !p.path.startsWith(from + "/"))) return [p];
       return to === null ? [] : [{ root: rootId, path: to + p.path.slice(from.length) }];
@@ -158,37 +177,49 @@ function parseNote(text: string) {
   if (m) {
     const inline = m[1].match(/^tags:\s*\[(.*)\]\s*$/m);
     if (inline) tags = inline[1].split(",").map((t) => t.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
-    else { const block = m[1].match(/^tags:\s*\r?\n((?:\s*-\s*.+\r?\n?)+)/m); if (block) tags = [...block[1].matchAll(/-\s*(.+)/g)].map((x) => x[1].trim().replace(/^["']|["']$/g, "")); }
+    else {
+      const block = m[1].match(/^tags:\s*\r?\n((?:\s*-\s*.+\r?\n?)+)/m);
+      if (block) tags = [...block[1].matchAll(/^\s*-\s*(.+)/gm)].map((x) => x[1].trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+      else {
+        const single = m[1].match(/^tags:\s*([^\[\r\n#]+?)\s*$/m);
+        if (single) { const v = single[1].trim().replace(/^["']|["']$/g, ""); if (v) tags = [v]; }
+      }
+    }
   }
   const plain = body
     .replace(/^\s*#\s+.*(?:\r?\n|$)/, "")
-    .replace(/```[\s\S]*?```/g, " ").replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/```[\s\S]*?```/g, " ").replace(/!\[[^\]]*\]\([^)]*\)/g, " ").replace(/\[\[(?:[^[\]|\n]*\|)?([^[\]|\n]*)\]\]/g, "$1").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/^\s*\|?[\s:|-]+\|?\s*$/gm, " ")
     .replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)/gm, "")
     .replace(/\|/g, " ").replace(/[*_`~]/g, "").replace(/\s+/g, " ").trim();
   return { body, plain, tags };
 }
-async function noteInfo(root: Root, abs: string, mtime?: number): Promise<NoteInfo> {
-  const text = await fs.readFile(abs, "utf8");
-  const { plain, tags } = parseNote(text);
+type CachedNote = { mtime: number; size: number; plain: string; tags: string[]; snippet: string };
+const noteCache = new Map<string, CachedNote>();
+async function readParsed(abs: string, stat?: { mtimeMs: number; size: number }): Promise<CachedNote> {
+  const st = stat ?? await fs.stat(abs);
+  const hit = noteCache.get(abs);
+  if (hit && hit.mtime === st.mtimeMs && hit.size === st.size) return hit;
+  const { plain, tags } = parseNote(await fs.readFile(abs, "utf8"));
+  const val: CachedNote = { mtime: st.mtimeMs, size: st.size, plain, tags, snippet: clip(plain, 220) };
+  if (noteCache.size > 5000) noteCache.clear();
+  noteCache.set(abs, val);
+  return val;
+}
+async function noteInfo(root: Root, abs: string, stat?: { mtimeMs: number; size: number }): Promise<NoteInfo> {
+  const parsed = await readParsed(abs, stat);
   return {
     root: root.id, rootName: root.name, path: path.relative(root.path, abs).split(path.sep).join("/"),
-    name: path.basename(abs).replace(/\.md$/i, ""), mtime: mtime ?? (await fs.stat(abs)).mtimeMs, snippet: clip(plain, 220), tags,
+    name: path.basename(abs).replace(/\.md$/i, ""), mtime: parsed.mtime, snippet: parsed.snippet, tags: parsed.tags,
   };
 }
-const tagCache = new Map<string, { mtime: number; tags: string[] }>();
-async function tagsOf(abs: string, mtime: number): Promise<string[]> {
-  const hit = tagCache.get(abs);
-  if (hit && hit.mtime === mtime) return hit.tags;
-  const tags = parseNote(await fs.readFile(abs, "utf8")).tags;
-  tagCache.set(abs, { mtime, tags });
-  return tags;
-}
 async function collect(root: Root) {
-  const notes: { abs: string; mtime: number }[] = [];
+  const notes: { abs: string; mtime: number; size: number }[] = [];
   const folders = new Map<string, number>();
   for (const abs of await walkNotes(root.path)) {
-    notes.push({ abs, mtime: (await fs.stat(abs)).mtimeMs });
+    const st = await fs.stat(abs).catch(() => null);
+    if (!st) continue;
+    notes.push({ abs, mtime: st.mtimeMs, size: st.size });
     let dir = path.dirname(path.relative(root.path, abs));
     while (dir && dir !== ".") { const k = dir.split(path.sep).join("/"); folders.set(k, (folders.get(k) || 0) + 1); dir = path.dirname(dir); }
   }
@@ -234,21 +265,31 @@ async function purgeOldTrash() {
 const app = express();
 app.disable("x-powered-by");
 
-const localAddrs = () => new Set(Object.values(os.networkInterfaces()).flat().map((i) => i?.address).filter(Boolean) as string[]);
+let cachedAddrs: { at: number; set: Set<string> } | null = null;
+function localAddrs() {
+  const now = Date.now();
+  if (!cachedAddrs || now - cachedAddrs.at > 10_000) {
+    cachedAddrs = { at: now, set: new Set(Object.values(os.networkInterfaces()).flat().map((i) => i?.address).filter(Boolean) as string[]) };
+  }
+  return cachedAddrs.set;
+}
 const extraHosts = (process.env.ALLOWED_HOSTS || "").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
 function hostAllowed(header: string | undefined): boolean {
   if (!header) return false;
   const h = header.toLowerCase().replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
-  return ["localhost", "127.0.0.1", "::1", os.hostname().toLowerCase()].includes(h) || localAddrs().has(h) ||
-    h.endsWith(".ts.net") || h.endsWith(".local") || h.endsWith(".localhost") || extraHosts.includes(h);
+  return ["localhost", "127.0.0.1", "::1", os.hostname().toLowerCase()].includes(h) ||
+    h.endsWith(".ts.net") || h.endsWith(".local") || h.endsWith(".localhost") || extraHosts.includes(h) || localAddrs().has(h);
 }
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   if (!hostAllowed(req.headers.host)) return res.status(403).json({ error: `Host "${req.headers.host}" is not allowed. Add it to ALLOWED_HOSTS.` });
-  const origin = req.headers.origin;
-  if (origin && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
-    let ok = false; try { ok = new URL(origin).host === req.headers.host; } catch {}
-    if (!ok) return res.status(403).json({ error: "Cross-origin request blocked" });
+  if (!["GET", "HEAD", "OPTIONS"].includes(req.method)) {
+    if (req.headers["sec-fetch-site"] === "cross-site") return res.status(403).json({ error: "Cross-origin request blocked" });
+    const origin = req.headers.origin;
+    if (origin) {
+      let ok = false; try { ok = new URL(origin).host.toLowerCase() === String(req.headers.host || "").toLowerCase(); } catch {}
+      if (!ok) return res.status(403).json({ error: "Cross-origin request blocked" });
+    }
   }
   next();
 });
@@ -269,7 +310,9 @@ app.post("/api/roots", wrap(async (req, res) => {
     abs = path.join(base, cleanName(req.body.name));
     await fs.mkdir(abs, { recursive: true });
   } else {
-    abs = path.resolve(String(req.body.path || ""));
+    const rawPath = String(req.body.path || "").trim();
+    if (!rawPath) throw new HttpError(400, "Folder path is required");
+    abs = path.resolve(rawPath);
     if (!(await fs.stat(abs).catch(() => null))?.isDirectory()) throw new HttpError(400, "Not a folder");
   }
   const name = String(req.body.name ?? "").trim() || path.basename(abs) || abs;
@@ -288,7 +331,11 @@ app.patch("/api/roots/:id", wrap(async (req, res) => {
   }));
 }));
 app.delete("/api/roots/:id", wrap(async (req, res) => {
-  await updateConfig((cfg) => { cfg.roots = cfg.roots.filter((r) => r.id !== req.params.id); });
+  await updateConfig((cfg) => {
+    cfg.roots = cfg.roots.filter((r) => r.id !== req.params.id);
+    if (cfg.pins) cfg.pins = cfg.pins.filter((p) => p.root !== req.params.id);
+    if (cfg.order) cfg.order = cfg.order.filter((o) => o.root !== req.params.id);
+  });
   res.json({ ok: true });
 }));
 
@@ -313,7 +360,33 @@ app.post("/api/fs/mkdir", wrap(async (req, res) => {
 
 app.get("/api/tree/:root", wrap(async (req, res) => {
   const root = await getRoot(req.params.root);
-  res.json(await readTree(root.path, ""));
+  const order = new Map((await loadConfig()).order?.filter((o) => o.root === root.id).map((o) => [o.dir, o.names]));
+  res.json(await readTree(root.path, "", order));
+}));
+app.put("/api/order", wrap(async (req, res) => {
+  const root = await getRoot(req.body.root), abs = await inside(root, req.body.dir), dir = relOf(root, abs);
+  if (!Array.isArray(req.body.names)) throw new HttpError(400, "The new order is missing");
+  if (!(await fs.stat(abs).catch(() => null))?.isDirectory()) throw new HttpError(400, "Not a folder");
+  const here = new Set(await fs.readdir(abs));
+  const names = [...new Set((req.body.names as unknown[]).map(String))].filter((n) => here.has(n));
+  await updateConfig((cfg) => { cfg.order = [...(cfg.order ?? []).filter((o) => o.root !== root.id || o.dir !== dir), { root: root.id, dir, names }]; });
+  res.json({ ok: true });
+}));
+app.get("/api/backlinks", wrap(async (req, res) => {
+  const root = await getRoot(req.query.root), target = relOf(root, await inside(root, req.query.path));
+  const paths = await notePaths(root), out: (Backlink & { mtime: number })[] = [];
+  for (const p of paths) {
+    if (p === target) continue;
+    const abs = path.join(root.path, p);
+    const text = await fs.readFile(abs, "utf8").catch(() => null);
+    if (text === null) continue;
+    const snippet = mentionOf(text, p, target, paths);
+    if (snippet !== null) {
+      const st = await fs.stat(abs).catch(() => null);
+      out.push({ path: p, name: noteName(p), snippet, mtime: st?.mtimeMs ?? 0 });
+    }
+  }
+  res.json(out.sort((a, b) => b.mtime - a.mtime).map(({ mtime, ...b }) => b));
 }));
 app.post("/api/node", wrap(async (req, res) => {
   const root = await getRoot(req.body.root);
@@ -337,7 +410,9 @@ app.patch("/api/node", wrap(async (req, res) => {
   const isNote = (await fs.stat(from)).isFile();
   let to: string;
   if (req.body.newParent !== undefined) {
-    to = path.join(await inside(root, req.body.newParent), path.basename(from));
+    const destDir = await inside(root, req.body.newParent);
+    if (!(await fs.stat(destDir).catch(() => null))?.isDirectory()) throw new HttpError(400, "Destination is not a folder");
+    to = path.join(destDir, path.basename(from));
     if (to === from) return res.json({ path: req.body.path, changed: [] });
     if (to.startsWith(from + path.sep)) throw new HttpError(400, "Cannot move a folder into itself");
   } else {
@@ -345,10 +420,10 @@ app.patch("/api/node", wrap(async (req, res) => {
     to = path.join(path.dirname(from), isNote ? n.replace(/\.md$/i, "") + ".md" : n);
   }
   if (existsSync(to) && to !== from && !(await sameFileNewCase(from, to))) throw new HttpError(409, "Something with that name already exists");
-  const changed = isNote ? await moveNote(root, from, to) : await moveFolder(root, from, to);
-  const newRel = path.relative(root.path, to).split(path.sep).join("/");
-  await remapPins(root.id, path.relative(root.path, from).split(path.sep).join("/"), newRel);
-  res.json({ path: newRel, changed: changed.map((n) => relOf(root, n)) });
+  const before = await notePaths(root), oldRel = relOf(root, from), newRel = relOf(root, to);
+  const changed = (isNote ? await moveNote(root, from, to) : await moveFolder(root, from, to)).map((n) => relOf(root, n));
+  await remapPaths(root.id, oldRel, newRel);
+  res.json({ path: newRel, changed: [...new Set([...changed, ...(await relink(root, before, oldRel, newRel))])] });
 }));
 app.delete("/api/node", wrap(async (req, res) => {
   const root = await getRoot(req.query.root);
@@ -356,14 +431,16 @@ app.delete("/api/node", wrap(async (req, res) => {
   if (p === root.path) throw new HttpError(400, "Cannot delete the root");
   const rel = path.relative(root.path, p).split(path.sep).join("/");
   const meta = await moveToTrash(root, p, rel);
-  await remapPins(root.id, rel, null);
+  await remapPaths(root.id, rel, null);
   res.json({ ok: true, trashId: meta.id });
 }));
 
 app.get("/api/file", wrap(async (req, res) => {
   const root = await getRoot(req.query.root);
   const p = await inside(root, req.query.path);
-  res.json({ content: await fs.readFile(p, "utf8"), mtime: (await fs.stat(p)).mtimeMs });
+  const st = await fs.stat(p);
+  if (!st.isFile()) throw new HttpError(400, "Not a file");
+  res.json({ content: await fs.readFile(p, "utf8"), mtime: st.mtimeMs });
 }));
 app.get("/api/stat", wrap(async (req, res) => {
   const root = await getRoot(req.query.root);
@@ -372,6 +449,7 @@ app.get("/api/stat", wrap(async (req, res) => {
 app.get("/api/download", wrap(async (req, res) => {
   const root = await getRoot(req.query.root);
   const p = await inside(root, req.query.path);
+  if (!(await fs.stat(p)).isFile()) throw new HttpError(400, "Not a file");
   res.download(p, path.basename(p));
 }));
 app.put("/api/file", wrap(async (req, res) => {
@@ -408,12 +486,16 @@ app.get("/api/asset", wrap(async (req, res) => {
   const raw = String(req.query.path || "");
   const p = raw.startsWith("/") ? await findSiteAsset(root, raw) : await inside(root, raw);
   if (!p) throw new HttpError(404, "Asset not found");
+  const st = await fs.stat(p).catch(() => null);
+  if (!st || !st.isFile()) throw new HttpError(404, "Asset not found");
   const type = mime.lookup(p) || "application/octet-stream";
   res.type(type);
   if (!/^(image|video|audio)\/|^application\/pdf$|^text\/plain$/.test(type)) res.attachment(path.basename(p));
   if (type !== "application/pdf") res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; font-src data:");
   res.setHeader("Cache-Control", "no-cache");
-  res.send(await fs.readFile(p));
+  res.sendFile(p, { dotfiles: "allow" }, (err) => {
+    if (err && !res.headersSent) res.status(404).json({ error: "Asset not found" });
+  });
 }));
 app.put("/api/asset", wrap(async (req, res) => {
   const root = await getRoot(req.body.root);
@@ -428,8 +510,9 @@ app.put("/api/asset", wrap(async (req, res) => {
 app.post("/api/upload", upload.single("file"), wrap(async (req, res) => {
   const f = req.file;
   if (!f) throw new HttpError(400, "No file");
-  const ext = path.extname(f.originalname) || (mime.extension(f.mimetype) ? "." + mime.extension(f.mimetype) : "");
-  const stem = path.basename(f.originalname, path.extname(f.originalname)).replace(/[^\w.-]+/g, "-").slice(0, 60) || "file";
+  const rawExt = path.extname(f.originalname) || (mime.extension(f.mimetype) ? "." + mime.extension(f.mimetype) : "");
+  const ext = rawExt.replace(/[^.\w-]/g, "").slice(0, 16);
+  const stem = path.basename(f.originalname, path.extname(f.originalname)).replace(/[^\w.-]+/g, "-").replace(/^\.+/, "").slice(0, 60) || "file";
   const unique = `${stem}-${crypto.randomBytes(3).toString("hex")}${ext}`;
   let error: string | undefined;
   if (req.body.target === "r2") {
@@ -466,7 +549,7 @@ app.post("/api/pins", wrap(async (req, res) => {
 }));
 app.get("/api/overview", wrap(async (_req, res) => {
   const cfg = await loadConfig();
-  const all: { root: Root; abs: string; mtime: number }[] = [];
+  const all: { root: Root; abs: string; mtime: number; size: number }[] = [];
   const stats = [];
   for (const root of cfg.roots) {
     if (!existsSync(root.path)) { stats.push({ root: root.id, name: root.name, path: root.path, missing: true, notes: 0, folders: [] }); continue; }
@@ -478,9 +561,9 @@ app.get("/api/overview", wrap(async (_req, res) => {
     });
   }
   all.sort((a, b) => b.mtime - a.mtime);
-  const recent = await Promise.all(all.slice(0, 24).map((n) => noteInfo(n.root, n.abs, n.mtime)));
+  const recent = await Promise.all(all.slice(0, 24).map((n) => noteInfo(n.root, n.abs, { mtimeMs: n.mtime, size: n.size })));
   const counts = new Map<string, number>();
-  for (const n of all) for (const t of await tagsOf(n.abs, n.mtime)) counts.set(t, (counts.get(t) || 0) + 1);
+  for (const n of all) for (const t of (await readParsed(n.abs, { mtimeMs: n.mtime, size: n.size })).tags) counts.set(t, (counts.get(t) || 0) + 1);
   const tags = [...counts].sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0])).slice(0, 60).map(([tag, count]) => ({ tag, count }));
   res.json({ recent, pinned: await resolvePins(), stats, total: all.length, tags });
 }));
@@ -492,14 +575,21 @@ app.get("/api/search", wrap(async (req, res) => {
     if (!existsSync(root.path)) continue;
     for (const abs of await walkNotes(root.path)) {
       const name = path.basename(abs).replace(/\.md$/i, "");
-      const text = await fs.readFile(abs, "utf8");
-      const { plain, tags } = parseNote(text);
-      const inName = name.toLowerCase().includes(q), idx = plain.toLowerCase().indexOf(q);
-      const inTag = tags.some((t) => t.toLowerCase().includes(q));
+      const parsed = await readParsed(abs).catch(() => null);
+      if (!parsed) continue;
+      const inName = name.toLowerCase().includes(q), idx = parsed.plain.toLowerCase().indexOf(q);
+      const inTag = parsed.tags.some((t) => t.toLowerCase().includes(q));
       if (!inName && idx < 0 && !inTag) continue;
-      const info = await noteInfo(root, abs);
-      if (idx >= 0) { const start = Math.max(0, idx - 60); info.snippet = (start ? "…" : "") + plain.slice(start, idx + 120); }
-      hits.push({ ...info, score: (inName ? 4 : 0) + (inTag ? 2 : 0) + (idx >= 0 ? 1 : 0) });
+      let snippet = parsed.snippet;
+      if (idx >= 0) {
+        const start = Math.max(0, idx - 60), end = idx + 120;
+        snippet = (start ? "…" : "") + parsed.plain.slice(start, end) + (parsed.plain.length > end ? "…" : "");
+      }
+      hits.push({
+        root: root.id, rootName: root.name, path: relOf(root, abs), name,
+        mtime: parsed.mtime, snippet, tags: parsed.tags,
+        score: (inName ? 4 : 0) + (inTag ? 2 : 0) + (idx >= 0 ? 1 : 0),
+      });
     }
   }
   hits.sort((a, b) => b.score - a.score || b.mtime - a.mtime);
@@ -529,6 +619,28 @@ const linkTo = (dir: string, abs: string) => path.relative(dir, abs).split(path.
 const relOf = (root: Root, abs: string) => path.relative(root.path, abs).split(path.sep).join("/");
 const mentions = (text: string, file: string) => { const n = path.basename(file); return text.includes(n) || text.includes(encodeURIComponent(n)) || text.includes(encodeURI(n)); };
 
+const notePaths = async (root: Root) => (await walkNotes(root.path)).map((n) => relOf(root, n));
+async function relink(root: Root, before: string[], from: string, to: string): Promise<string[]> {
+  const after = await notePaths(root), changed: string[] = [];
+  const swap = (p: string, a: string, b: string) => (p === a || p.startsWith(a + "/") ? b + p.slice(a.length) : p);
+  for (const note of after) {
+    const abs = path.join(root.path, note);
+    try {
+      const text = await fs.readFile(abs, "utf8");
+      if (!text.includes("[[")) continue;
+      const next = mapWiki(text, (ref) => {
+        if (ref.startsWith("#")) return null;
+        const old = findNote(ref, before, swap(note, to, from));
+        if (!old.path) return null;
+        const now = swap(old.path, from, to);
+        if (findNote(ref, after, note).path === now || !linkable(now) || !after.includes(now)) return null;
+        return refTo(now, after, note) + (old.heading && `#${old.heading}`);
+      });
+      if (next !== text) { await writeAtomic(abs, next); changed.push(note); }
+    } catch (e) { console.error(`Could not update the links in ${abs}`, e); }
+  }
+  return changed;
+}
 async function sameFileNewCase(a: string, b: string) {
   if (a.normalize().toLowerCase() !== b.normalize().toLowerCase()) return false;
   const [x, y] = await Promise.all([fs.lstat(a), fs.lstat(b)]);
@@ -633,8 +745,15 @@ app.post("/api/assets/upload", wrap(async (_req, res) => {
     const files = await scanPending();
     const urls = new Map<string, string>();
     const failed: { file: string; error: string }[] = [];
+    const seenNames = new Set<string>();
     for (const [abs] of files) {
-      try { urls.set(abs, await putR2(await fs.readFile(abs), path.basename(abs), (mime.lookup(abs) as string) || "application/octet-stream")); }
+      let name = path.basename(abs);
+      if (seenNames.has(name.toLowerCase())) {
+        const ext = path.extname(name);
+        name = `${path.basename(name, ext)}-${crypto.randomBytes(3).toString("hex")}${ext}`;
+      }
+      seenNames.add(name.toLowerCase());
+      try { urls.set(abs, await putR2(await fs.readFile(abs), name, (mime.lookup(abs) as string) || "application/octet-stream", AbortSignal.timeout(90_000))); }
       catch (e: any) { failed.push({ file: path.basename(abs), error: e.message }); }
     }
     const changed: { root: string; path: string }[] = [];
@@ -654,14 +773,23 @@ app.post("/api/assets/upload", wrap(async (_req, res) => {
       for (const url of urls.values()) text = text.split(url).join("");
       for (const abs of unused) if (mentions(text, abs)) unused.delete(abs);
     }
-    for (const abs of unused) { const { root } = files.get(abs)!; await moveToTrash(root, abs, relOf(root, abs)).catch((e) => console.error(`Could not move ${abs} to the trash`, e)); }
+    for (const abs of unused) {
+      const { root } = files.get(abs)!;
+      await moveToTrash(root, abs, relOf(root, abs)).catch((e) => console.error(`Could not move ${abs} to the trash`, e));
+      await fs.rmdir(path.dirname(abs)).catch(() => {});
+    }
     res.json({ uploaded: urls.size, failed, notesUpdated: changed.length, changed });
   } finally { uploading = false; }
 }));
 
+const trashId = (raw: unknown) => {
+  const id = String(raw ?? "").replace(/[^\w-]/g, "");
+  if (!id) throw new HttpError(400, "Invalid trash id");
+  return id;
+};
 app.get("/api/trash", wrap(async (_req, res) => res.json(await listTrash())));
 app.post("/api/trash/:id/restore", wrap(async (req, res) => {
-  const id = String(req.params.id).replace(/[^\w-]/g, "");
+  const id = trashId(req.params.id);
   const dir = path.join(TRASH_DIR, id);
   const meta: TrashMeta = JSON.parse(await fs.readFile(path.join(dir, "meta.json"), "utf8").catch(() => { throw new HttpError(404, "Not in the trash"); }));
   const root = await getRoot(meta.root).catch(() => { throw new HttpError(404, `The folder "${meta.rootName}" isn't in the sidebar any more — add it back first`); });
@@ -673,7 +801,7 @@ app.post("/api/trash/:id/restore", wrap(async (req, res) => {
   res.json({ root: root.id, path: path.relative(root.path, target).split(path.sep).join("/"), type: meta.type });
 }));
 app.delete("/api/trash/:id", wrap(async (req, res) => {
-  await fs.rm(path.join(TRASH_DIR, String(req.params.id).replace(/[^\w-]/g, "")), { recursive: true, force: true });
+  await fs.rm(path.join(TRASH_DIR, trashId(req.params.id)), { recursive: true, force: true });
   res.json({ ok: true });
 }));
 app.delete("/api/trash", wrap(async (_req, res) => { await fs.rm(TRASH_DIR, { recursive: true, force: true }); res.json({ ok: true }); }));
@@ -740,11 +868,14 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
 const tailscaleIPs = () => Object.values(os.networkInterfaces()).flat()
   .filter((i) => i && i.family === "IPv4" && /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(i.address)).map((i) => i!.address);
 const bound = new Set<string>();
+const servers = new Set<ReturnType<typeof app.listen>>();
 function bind(host: string) {
   if (bound.has(host)) return;
   bound.add(host);
   const srv = app.listen(PORT, host, () => console.log(`Reptar listening on http://${host.includes(":") ? `[${host}]` : host}:${PORT}${host === "0.0.0.0" ? "  (open to your whole network!)" : ""}`));
-  srv.on("error", (e: any) => { bound.delete(host); console.error(`Could not listen on ${host}:${PORT} — ${e.code || e.message}`); });
+  servers.add(srv);
+  srv.on("close", () => servers.delete(srv));
+  srv.on("error", (e: any) => { bound.delete(host); servers.delete(srv); console.error(`Could not listen on ${host}:${PORT} — ${e.code || e.message}`); });
 }
 function bindAll() {
   for (const token of HOST_SPEC.split(",").map((t) => t.trim()).filter(Boolean)) {
@@ -757,3 +888,13 @@ function bindAll() {
 bindAll();
 if (HOST_SPEC.includes("tailscale")) setInterval(bindAll, 30_000).unref(); // Tailscale may start after us (e.g. at login)
 purgeOldTrash().catch(() => {});
+setInterval(() => purgeOldTrash().catch(() => {}), 86400_000).unref();
+const shutdown = () => {
+  let left = servers.size;
+  if (!left) process.exit(0);
+  const done = () => { if (--left <= 0) process.exit(0); };
+  servers.forEach((s) => s.close(done));
+  setTimeout(() => process.exit(0), 5000).unref();
+};
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);

@@ -10,7 +10,7 @@ self.addEventListener("activate", (e) => {
 });
 
 const timeout = (ms) => new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), ms));
-async function put(req, res) { if (res.ok && res.status === 200) { const c = await caches.open(RUNTIME); await c.put(req, res.clone()); } return res; }
+async function put(req, res, name = RUNTIME) { if (res.ok && res.status === 200) { const c = await caches.open(name); await c.put(req, res.clone()); } return res; }
 
 self.addEventListener("fetch", (e) => {
   const req = e.request, url = new URL(req.url);
@@ -25,7 +25,11 @@ self.addEventListener("fetch", (e) => {
     })());
     return;
   }
-  if (/^\/(assets|excalidraw-assets)\//.test(url.pathname) || /\.(png|ico|webmanifest)$/.test(url.pathname)) {
+  if (url.pathname.startsWith("/assets/")) {
+    e.respondWith(caches.match(req, { cacheName: SHELL }).then((hit) => hit || fetch(req).then((r) => put(req, r, SHELL))));
+    return;
+  }
+  if (url.pathname.startsWith("/excalidraw-assets/") || /\.(png|ico|webmanifest)$/.test(url.pathname)) {
     e.respondWith(caches.match(req).then((hit) => hit || fetch(req).then((r) => put(req, r))));
     return;
   }

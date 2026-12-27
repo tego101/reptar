@@ -96,6 +96,8 @@ test("blocks unknown Host headers (DNS rebinding) and cross-origin writes", asyn
   assert.equal(await rawRequest({ Host: "reptar.test" }), 200);
   assert.equal(await rawRequest({ Host: "my-mac.tail1234.ts.net" }), 200);
   assert.equal(await rawRequest({ Host: `127.0.0.1:${port}`, Origin: "https://evil.example.com" }, "DELETE", "/api/trash"), 403);
+  assert.equal(await rawRequest({ Host: `127.0.0.1:${port}`, "Sec-Fetch-Site": "cross-site" }, "DELETE", "/api/trash"), 403);
+  assert.equal(await rawRequest({ Host: "REPTAR.TEST", Origin: "http://reptar.test" }, "POST", "/api/pins"), 200);
   assert.equal(await rawRequest({ Host: `127.0.0.1:${port}`, Origin: `http://127.0.0.1:${port}` }, "GET"), 200);
 });
 
@@ -161,4 +163,10 @@ test("note previews keep real text (numbers, no repeated title, no list markers)
   assert.equal(n.snippet, "500g flour, 350g water. done item 2nd item");
   assert.deepEqual(n.tags, ["food"]);
   assert.ok(ov.tags.some((t: any) => t.tag === "food"));
+  const p2 = (await mk("", "note", "HyphenTag", "---\ntags:\n  - food-prep\n---\n\nready")).json.path;
+  const search1 = (await api("GET", "/api/search?q=food-prep")).json;
+  assert.ok(search1.some((x: any) => x.path === p2));
+  await api("PUT", "/api/file", { root, path: p2, content: "---\ntags: solo-tag\n---\n\nupdated-needle" });
+  const search2 = (await api("GET", "/api/search?q=updated-needle")).json;
+  assert.deepEqual(search2.find((x: any) => x.path === p2)?.tags, ["solo-tag"]);
 });

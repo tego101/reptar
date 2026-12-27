@@ -7,9 +7,11 @@
 ## Features
 
 - **Plain files, no lock-in.** Point Reptar at any folder (or create new ones). Notes are ordinary `.md` files you can also edit in VS Code, git, Obsidian, etc.
-- **Nested folders** in a tree, with a Home dashboard: search across titles, text and tags, pinned notes, recents, tag browsing, and folder view with bulk move/delete.
+- **Nested folders** in a tree, with clickable breadcrumbs and a Home dashboard: search across titles, text and tags, pinned notes, recents, tag browsing, and folder view with bulk move/delete.
 - **Comfortable writing**: a readable column, your choice of text size, font and line width (**Aa**), focus mode (⌘.), optional centred typing line, and on phones a format bar right above the keyboard.
 - **Rich editor** ([Tiptap](https://tiptap.dev)): `/` slash menu, floating format bar, tables, task lists, syntax-highlighted code, ⌘K links, outline panel, word count, paste-Markdown conversion.
+- **Links between notes**: type `[[` to link to another note, `[[Note|other text]]` to change the wording, or `[[Note#Heading]]` to jump to a section. Each note lists the notes that link to it. Renaming or moving a note updates the `[[links]]` that point to it, and clicking a link to a note that doesn't exist yet offers to create it.
+- **Your own order**: choose **Manual** in the sort menu, then drag notes and folders into place (or use the arrows in folder view). The order is the same on all your devices.
 - **Move freely**: moving a note or folder keeps its images working. Files that only that note uses move along; links to shared ones are updated.
 - **Images you can resize**: S/M/L/Full presets or drag, plus alt text. Width is stored Obsidian-style: `![alt|300](src)`.
 - **Whiteboard** ([Excalidraw](https://excalidraw.com)): drawings are saved as editable `.excalidraw.svg` files that render as images everywhere.
@@ -39,14 +41,26 @@ npm start            # → http://localhost:7777
 
 Open the app, click **Add folder**, and pick (or create) a notes folder. For development use `npm run dev` (API + Vite with hot reload).
 
-### Run as a macOS service
+### Run as a service (macOS and Linux)
 
 ```bash
 scripts/reptar install     # starts at login, restarts if it crashes; also symlinks `reptar` into ~/.local/bin
 reptar status | start | stop | restart | rebuild | logs | uninstall
 ```
 
-`restart`/`start` regenerate the launchd entry with your current Node, so upgrading Node can't break it. Logs: `~/Library/Logs/reptar.log`. On Linux, run `npm start` under systemd or your supervisor of choice (no script provided yet).
+`restart`/`start` regenerate the service entry with your current Node, so upgrading Node can't break it.
+
+- **macOS** uses launchd. Logs: `~/Library/Logs/reptar.log`.
+- **Linux** uses a systemd user service, so no root is needed. On a home server, run `loginctl enable-linger` once so Reptar also runs while you're logged out. Without systemd, run `npm start` under your own supervisor.
+
+### Run at sign-in (Windows)
+
+```bat
+scripts\reptar.cmd install
+scripts\reptar.cmd status
+```
+
+The other commands are the same as above. It starts when you sign in, runs without a window, restarts after a crash and doesn't need administrator rights. Logs: `%LOCALAPPDATA%\Reptar\reptar.log`. Windows support is new, so please report problems.
 
 ## Security model — read this
 
@@ -81,7 +95,7 @@ Already serving something else? Check `tailscale serve status` first, because th
 - **Syncs by itself** when the server is reachable again, or next time you open the app. Tap the pill at the bottom to see what's unsynced, retry, download a copy or discard.
 - **Doesn't overwrite.** If a note also changed elsewhere, your version is saved next to it as `<name> (offline copy).md`. If a new note's name was taken, it becomes `<name> 1.md`.
 - **Starting the app with no connection** (and offline images) needs a service worker, which browsers only allow on **HTTPS** or `localhost`. Run `tailscale serve --bg 7777`, open the `https://….ts.net` address and add it to your home screen. Over plain `http://`, offline only works while the app stays open.
-- **Still needs a connection:** folders, renaming/moving/deleting notes that are already on the server, attachments, saving drawings, pins and Trash.
+- **Still needs a connection:** folders, renaming/moving/deleting notes that are already on the server, attachments, opening or saving drawings, pins, manual ordering and Trash.
 - Unsynced changes live in that browser only, so sync before clearing site data. The `http://` and `https://` addresses have separate storage.
 
 ## Cloudflare R2 (optional)
@@ -99,7 +113,7 @@ Environment variables (`R2_*`) work too; in-app settings take priority. Without 
 |---|---|
 | Notes | Your folders, as `.md` files |
 | Local assets | `.assets/` next to the notes that use them |
-| Folder list, pins, R2 settings | `~/.reptar/config.json` (override with `REPTAR_HOME`) |
+| Folder list, pins, manual order, R2 settings | `~/.reptar/config.json` (override with `REPTAR_HOME`) |
 | Trash | `~/.reptar/trash` (purged after 30 days) |
 | New-folder location | `~/Notes` (override with `REPTAR_NOTES_DIR`) |
 
@@ -116,21 +130,18 @@ Images referenced by site-root paths (like `/media/x.jpg` in an Astro/Hugo site)
 
 ```bash
 npm run dev      # API on :7777 + Vite with HMR
-npm test         # API + offline-sync tests (real server with a temp config, mock S3)
+npm test         # API, links, safety and offline-sync tests (real server with a temp config, mock S3)
 npx tsc --noEmit
 ```
 
 The dev server listens on `localhost` only. `DEV_HOST=0.0.0.0 npm run dev` opens it to your network. **Reptar has no login, so anyone who can reach that port can read and write files on this machine.** Only do that on a network you trust.
 
-Every push runs the type check, build and tests on Linux and macOS.
+Every push runs the type check, build and tests on Linux and macOS, and installs and removes the service on Linux and Windows.
 
 Stack: Vite, React 18, TypeScript, Express 5, Tiptap 3, Excalidraw, AWS SDK v3 (S3 API for R2).
 
 ## Roadmap / not yet
 
-- `[[wiki-links]]` and backlinks
-- Custom manual ordering of notes (currently sorted by name/date)
-- Linux/Windows service helpers
 - Multi-user / authentication (intentionally out of scope; use your network layer)
 
 ## Author
