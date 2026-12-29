@@ -2,7 +2,7 @@
 <h1 align="center">Reptar</h1>
 <p align="center">A free, self-hosted notes app for Markdown. Your notes stay plain <code>.md</code> files in normal folders.</p>
 
-<p align="center"><img src="docs/screenshots/editor-dark.png" alt="Reptar editor" width="860"></p>
+<p align="center"><img src="docs/screenshots/reptar-cover.jpg" alt="Reptar — Your notes. Plain Markdown. Self-hosted editor with local Markdown folders." width="860"></p>
 
 ## Features
 
